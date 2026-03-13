@@ -157,6 +157,9 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
     int64_t start_pts = seg.start_pts;
     int64_t end_pts = seg.end_pts;
 
+    double start_time = seg.start_time;
+    double end_time = start_time + seg.duration;
+
     AVFormatContext* input_ctx = nullptr;
 
     // 打开输入文件（每次重新打开，保证线程安全）
@@ -168,6 +171,9 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
         avformat_close_input(&input_ctx);
         return segment_data;
     }
+
+    // seek 到目标时间
+    av_seek_frame(input_ctx, video_stream_index, start_pts, AVSEEK_FLAG_BACKWARD);
 
     AVFormatContext* output_ctx = nullptr;
 
@@ -193,8 +199,6 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
         AVStream* out_stream = avformat_new_stream(output_ctx, nullptr);
 
         avcodec_parameters_copy(out_stream->codecpar, in_stream->codecpar);
-
-        out_stream->time_base = in_stream->time_base;
 
         stream_map[i] = stream_index++;
     }
@@ -229,9 +233,21 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
 
     av_dict_free(&opts);
 
-    // seek 到目标时间
-    av_seek_frame(input_ctx, video_stream_index, start_pts, AVSEEK_FLAG_BACKWARD);
+    // 初始化 h264 bitstream filter
+    AVBSFContext* bsf = nullptr;
+    const AVBitStreamFilter* filter = av_bsf_get_by_name("h264_mp4toannexb");
 
+    av_bsf_alloc(filter, &bsf);
+
+    AVStream* vstream = input_ctx->streams[video_stream_index];
+
+    avcodec_parameters_copy(bsf->par_in, vstream->codecpar);
+
+    bsf->time_base_in = vstream->time_base;
+
+    av_bsf_init(bsf);
+
+    // demux + remux 循环
     AVPacket pkt{};
 
     bool video_started = false;
@@ -247,11 +263,32 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
             continue;
         }
 
+        if (!video_started && in_index != video_stream_index) {
+            av_packet_unref(&pkt);
+            continue;
+        }
+
         AVStream* in_stream = input_ctx->streams[in_index];
         AVStream* out_stream = output_ctx->streams[stream_map[in_index]];
 
+        int64_t pts = pkt.pts;
+        if (pts == AV_NOPTS_VALUE) {
+            pts = pkt.dts;
+        }
+        if (pts == AV_NOPTS_VALUE) {
+            av_packet_unref(&pkt);
+            continue;
+        }
+
         if (in_index == video_stream_index) {
-            if (!video_started) {
+            double t = pts * av_q2d(input_ctx->streams[video_stream_index]->time_base);
+
+            if (t > end_time) {
+                av_packet_unref(&pkt);
+                break;
+            }
+
+            if (!video_started && in_index == video_stream_index) {
                 if (!(pkt.flags & AV_PKT_FLAG_KEY)) {
                     av_packet_unref(&pkt);
                     continue;
@@ -261,35 +298,7 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
             }
         }
 
-        if (pkt.pts == AV_NOPTS_VALUE) {
-            av_packet_unref(&pkt);
-            continue;
-        }
-
-        // 超过 segment 边界
-        if (pkt.pts >= end_pts) {
-            av_packet_unref(&pkt);
-            break;
-        }
-
-        if (first_pts == AV_NOPTS_VALUE) {
-            first_pts = pkt.pts;
-            first_dts = pkt.dts;
-        }
-
-        if (pkt.dts != AV_NOPTS_VALUE) {
-            pkt.dts -= first_dts;
-        }
-
-        if (pkt.pts != AV_NOPTS_VALUE) {
-            pkt.pts -= first_dts;
-        }
-
-        if (pkt.pts != AV_NOPTS_VALUE &&
-            pkt.dts != AV_NOPTS_VALUE &&
-            pkt.pts < pkt.dts) {
-            pkt.pts = pkt.dts;
-        }
+        pkt.stream_index = stream_map[in_index];
 
         // 时间戳转换
         pkt.pts = av_rescale_q_rnd(
@@ -314,15 +323,26 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
 
         pkt.pos = -1;
 
-        pkt.stream_index = stream_map[in_index];
+        if (in_stream->codecpar->codec_id == AV_CODEC_ID_H264) {
+            av_bsf_send_packet(bsf, &pkt);
 
-        if (av_interleaved_write_frame(output_ctx, &pkt) < 0) {
+            while (av_bsf_receive_packet(bsf, &pkt) == 0) {
+                if (av_interleaved_write_frame(output_ctx, &pkt) < 0) {
+                    av_packet_unref(&pkt);
+                    break;
+                }
+                av_packet_unref(&pkt);
+            }
+        } else {
+            if (av_interleaved_write_frame(output_ctx, &pkt) < 0) {
+                av_packet_unref(&pkt);
+                break;
+            }
             av_packet_unref(&pkt);
-            break;
         }
-
-        av_packet_unref(&pkt);
     }
+
+    // 结束 mux
 
     // 写 trailer
     av_write_trailer(output_ctx);
@@ -340,6 +360,7 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
     // 释放
     avformat_free_context(output_ctx);
     avformat_close_input(&input_ctx);
+    av_bsf_free(&bsf);
 
     return segment_data;
 }
