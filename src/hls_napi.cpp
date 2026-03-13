@@ -34,6 +34,11 @@ HlsNapi::HlsNapi(const Napi::CallbackInfo& info) : Napi::ObjectWrap<HlsNapi>(inf
     Napi::Number targetDuration = info.Length() > 1 ? info[1].As<Napi::Number>() : Napi::Number::New(env, 2);
     int64_t duration = targetDuration.Int64Value();
 
+    if (duration < 1) {
+        Napi::TypeError::New(env, "Target duration must be greater than or equal to 1").ThrowAsJavaScriptException();
+        return;
+    }
+
     hls = std::make_unique<Hls>(path, static_cast<int>(duration));
 }
 
