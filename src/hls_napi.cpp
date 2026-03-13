@@ -7,6 +7,7 @@ Napi::Object HlsNapi::Init(Napi::Env env, Napi::Object exports) {
     Napi::Function ctor = DefineClass(env, "Hls", {
         InstanceMethod("m3u8", &HlsNapi::m3u8),
         InstanceMethod("ts", &HlsNapi::ts),
+        InstanceMethod("size", &HlsNapi::size),
     });
 
     exports.Set("Hls", ctor);
@@ -74,6 +75,11 @@ Napi::Value HlsNapi::ts(const Napi::CallbackInfo& info) {
     worker->Queue();
 
     return deferred.Promise();
+}
+
+Napi::Value HlsNapi::size(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    return Napi::Number::New(env, hls->size());
 }
 
 Napi::Object Init(Napi::Env env, Napi::Object exports) {

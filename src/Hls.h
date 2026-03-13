@@ -44,6 +44,8 @@ public:
      */
     std::vector<uint8_t> ts(int index);
 
+    int size() const { return segments.size(); }
+
 private:
     std::string input_path;
 

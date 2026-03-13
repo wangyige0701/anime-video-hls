@@ -17,4 +17,5 @@ private:
 
     Napi::Value m3u8(const Napi::CallbackInfo& info);
     Napi::Value ts(const Napi::CallbackInfo& info);
+    Napi::Value size(const Napi::CallbackInfo& info);
 };
