@@ -26,7 +26,7 @@ struct HlsSegment {
 
 class Hls {
 public:
-    Hls(const std::string& input_path, int segment_duration);
+    Hls(const std::string& input_path, int segment_duration = 4);
     ~Hls();
 
     // 禁止拷贝
@@ -61,4 +61,6 @@ private:
      * 生成指定序号的 ts 切片数据
      */
     std::vector<uint8_t> generateSegment(int index);
+
+    void setupBitstreamFilter(AVCodecID codec_id, AVStream* stream, AVBSFContext*& bsf);
 };
