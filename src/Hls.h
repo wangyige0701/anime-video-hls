@@ -13,6 +13,8 @@ extern "C" {
 #include <vector>
 #include <memory>
 #include <functional>
+#include <mutex>
+#include <condition_variable>
 
 struct HlsSegment {
     int index;
@@ -57,10 +59,19 @@ private:
     std::vector<uint8_t> m3u8_cache = {};
     std::vector<HlsSegment> segments;
 
+    // 解复用池
+    std::vector<AVFormatContext*> ctx_pool;
+    std::mutex ctx_pool_mutex;
+    std::condition_variable pool_cv;
+    int pool_size = 1;
+
     /**
      * 生成指定序号的 ts 切片数据
      */
     std::vector<uint8_t> generateSegment(int index);
 
     void setupBitstreamFilter(AVCodecID codec_id, AVStream* stream, AVBSFContext*& bsf);
+
+    AVFormatContext* acquireCtx();
+    void releaseCtx(AVFormatContext* ctx);
 };

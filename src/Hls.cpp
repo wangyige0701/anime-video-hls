@@ -107,9 +107,35 @@ Hls::Hls(const std::string& input_path, int segment_duration) : input_path(input
     }
 
     avformat_close_input(&input_ctx);
+
+    try {
+        for (int i = 0; i < pool_size; i++) {
+            AVFormatContext* ctx = nullptr;
+
+            if (avformat_open_input(&ctx, input_path.c_str(), nullptr, nullptr) < 0) {
+                throw std::runtime_error("Failed to open input file");
+            }
+
+            if (avformat_find_stream_info(ctx, nullptr) < 0) {
+                avformat_close_input(&ctx);
+                throw std::runtime_error("Failed to find stream info");
+            }
+
+            ctx_pool.push_back(ctx);
+        }
+    } catch (const std::exception& e) {
+        for (auto& ctx : ctx_pool) {
+            avformat_close_input(&ctx);
+        }
+    }
+
 }
 
-Hls::~Hls() = default;
+Hls::~Hls() {
+    for (auto& ctx : ctx_pool) {
+        avformat_close_input(&ctx);
+    }
+};
 
 std::vector<uint8_t> Hls::m3u8() {
     if (!m3u8_cache.empty()) {
@@ -160,14 +186,27 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
 
     // 使用 RAII 包装器管理所有 FFmpeg 资源
     struct FFmpegResourceGuard {
-        AVFormatContext*& input_ctx;
+        AVFormatContext* input_ctx;
         AVFormatContext*& output_ctx;
         AVIOContext*& pb;
         AVBSFContext*& bsf;
         uint8_t*& buffer;
+        std::function<void(AVFormatContext*)> releaseCtx;
 
-        FFmpegResourceGuard(AVFormatContext*& input_ctx, AVFormatContext*& output_ctx, AVIOContext*& pb, AVBSFContext*& bsf, uint8_t*& buffer)
-            : input_ctx(input_ctx), output_ctx(output_ctx), pb(pb), bsf(bsf), buffer(buffer) {}
+        FFmpegResourceGuard(
+            AVFormatContext* input_ctx,
+            AVFormatContext*& output_ctx,
+            AVIOContext*& pb,
+            AVBSFContext*& bsf,
+            uint8_t*& buffer,
+            std::function<void(AVFormatContext*)> releaseCtx
+        )
+            : input_ctx(input_ctx),
+            output_ctx(output_ctx),
+            pb(pb),
+            bsf(bsf),
+            buffer(buffer),
+            releaseCtx(releaseCtx) {}
 
         ~FFmpegResourceGuard() {
             if (buffer) {
@@ -183,7 +222,8 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
                 avformat_free_context(output_ctx);
             }
             if (input_ctx) {
-                avformat_close_input(&input_ctx);
+                releaseCtx(input_ctx);
+                input_ctx = nullptr;
             }
         }
 
@@ -192,14 +232,22 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
     };
 
     // 管理资源
-    AVFormatContext* input_ctx = nullptr;
+    AVFormatContext* input_ctx = acquireCtx();
     AVFormatContext* output_ctx = nullptr;
     AVIOContext* pb = nullptr;
     AVBSFContext* bsf = nullptr;
     // 获取内存 buffer
     uint8_t* buffer = nullptr;
 
-    FFmpegResourceGuard guard(input_ctx, output_ctx, pb, bsf, buffer);
+    FFmpegResourceGuard guard(
+        input_ctx,
+        output_ctx,
+        pb,
+        bsf,
+        buffer,
+        [this](AVFormatContext* ctx) {
+        this->releaseCtx(ctx);
+    });
 
     auto handleError = [&](const char* msg, int ret = 0) -> std::vector<uint8_t> {
         if (ret < 0) {
@@ -219,15 +267,6 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
 
     double start_time = seg.start_time;
     double end_time = start_time + seg.duration;
-
-    // 打开输入文件（每次重新打开，保证线程安全）
-    if (int ret = avformat_open_input(&input_ctx, input_path.c_str(), nullptr, nullptr); ret < 0) {
-        return handleError("Failed to open input file", ret);
-    }
-
-    if (int ret = avformat_find_stream_info(input_ctx, nullptr); ret < 0) {
-        return handleError("Failed to find stream info", ret);
-    }
 
     // seek 到目标时间
     if (int ret = avformat_seek_file(
@@ -462,4 +501,25 @@ void Hls::setupBitstreamFilter(AVCodecID codec_id, AVStream* stream, AVBSFContex
             throw std::runtime_error("Failed to initialize bitstream filter");
         }
     }
+}
+
+AVFormatContext* Hls::acquireCtx() {
+    std::unique_lock<std::mutex> lock(ctx_pool_mutex);
+    pool_cv.wait(lock, [this] { return !ctx_pool.empty(); });
+
+    AVFormatContext* ctx = ctx_pool.back();
+    ctx_pool.pop_back();
+
+    avformat_flush(ctx);
+
+    return ctx;
+}
+
+void Hls::releaseCtx(AVFormatContext* ctx) {
+    avformat_flush(ctx);
+    {
+        std::lock_guard<std::mutex> lock(ctx_pool_mutex);
+        ctx_pool.push_back(ctx);
+    }
+    pool_cv.notify_one();
 }
