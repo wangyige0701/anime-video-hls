@@ -317,6 +317,7 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
     AVPacket pkt{};
 
     bool video_started = false;
+    int64_t last_dts = AV_NOPTS_VALUE;
 
     while (av_read_frame(input_ctx, &pkt) >= 0) {
         int in_index = pkt.stream_index;
@@ -334,24 +335,30 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
         AVStream* in_stream = input_ctx->streams[in_index];
         AVStream* out_stream = output_ctx->streams[stream_map[in_index]];
 
-        int64_t pts = pkt.pts;
-        if (pts == AV_NOPTS_VALUE) {
-            pts = pkt.dts;
-        }
-        if (pts == AV_NOPTS_VALUE) {
+        if (pkt.pts == AV_NOPTS_VALUE && pkt.dts != AV_NOPTS_VALUE)
+            pkt.pts = pkt.dts;
+
+        if (pkt.dts == AV_NOPTS_VALUE && pkt.pts != AV_NOPTS_VALUE)
+            pkt.dts = pkt.pts;
+
+        if (pkt.pts == AV_NOPTS_VALUE) {
             av_packet_unref(&pkt);
             continue;
         }
 
+        if (pkt.dts > pkt.pts) {
+            pkt.dts = pkt.pts;
+        }
+
         if (in_index == video_stream_index) {
-            double t = pts * av_q2d(input_ctx->streams[video_stream_index]->time_base);
+            double t = pkt.pts * av_q2d(in_stream->time_base);
 
             if (t > end_time) {
                 av_packet_unref(&pkt);
                 break;
             }
 
-            if (!video_started && in_index == video_stream_index) {
+            if (!video_started) {
                 if (!(pkt.flags & AV_PKT_FLAG_KEY)) {
                     av_packet_unref(&pkt);
                     continue;
@@ -366,6 +373,18 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
         av_packet_rescale_ts(&pkt, in_stream->time_base, out_stream->time_base);
 
         pkt.pos = -1;
+
+        // DTS 修正，mkv 可能会有 dts 重复的情况
+        if (pkt.dts != AV_NOPTS_VALUE) {
+            if (last_dts != AV_NOPTS_VALUE && pkt.dts <= last_dts) {
+                pkt.dts = last_dts + 1;
+                pkt.pts = std::max(pkt.pts, pkt.dts);
+                if (pkt.pts < pkt.dts) {
+                    pkt.pts = pkt.dts;
+                }
+            }
+            last_dts = pkt.dts;
+        }
 
         if (bsf && in_index == video_stream_index) {
             // pkt becomes owned by bsf
