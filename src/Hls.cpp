@@ -239,6 +239,7 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
         AVSEEK_FLAG_BACKWARD); ret < 0) {
         return handleError("Seek failed", ret);
     }
+    avformat_flush(input_ctx);
 
     // 创建输出 mpegts
     if (int ret = avformat_alloc_output_context2(&output_ctx, nullptr, "mpegts", nullptr); ret < 0) {
