@@ -265,9 +265,6 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
     int64_t start_pts = seg.start_pts;
     int64_t end_pts = seg.end_pts;
 
-    double start_time = seg.start_time;
-    double end_time = start_time + seg.duration;
-
     // seek 到目标时间
     if (int ret = avformat_seek_file(
         input_ctx,
@@ -280,14 +277,13 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
     }
     avformat_flush(input_ctx);
 
-    // 创建输出 mpegts
+    // 创建输出 ts 容器
     if (int ret = avformat_alloc_output_context2(&output_ctx, nullptr, "mpegts", nullptr); ret < 0) {
         return handleError("Failed to alloc output context", ret);
     }
 
-    std::vector<int> stream_map(input_ctx->nb_streams, -1);
-
     int stream_index = 0;
+    std::vector<int> stream_map(input_ctx->nb_streams, -1);
 
     // 创建输出流
     for (unsigned int i = 0; i < input_ctx->nb_streams; i++) {
@@ -357,7 +353,6 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
     AVPacket pkt{};
 
     bool video_started = false;
-    int64_t last_dts = AV_NOPTS_VALUE;
 
     while (av_read_frame(input_ctx, &pkt) >= 0) {
         int in_index = pkt.stream_index;
@@ -375,25 +370,22 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
         AVStream* in_stream = input_ctx->streams[in_index];
         AVStream* out_stream = output_ctx->streams[stream_map[in_index]];
 
-        if (pkt.pts == AV_NOPTS_VALUE && pkt.dts != AV_NOPTS_VALUE)
-            pkt.pts = pkt.dts;
-
-        if (pkt.dts == AV_NOPTS_VALUE && pkt.pts != AV_NOPTS_VALUE)
-            pkt.dts = pkt.pts;
-
-        if (pkt.pts == AV_NOPTS_VALUE) {
+        if (pkt.pts == AV_NOPTS_VALUE && pkt.dts == AV_NOPTS_VALUE) {
             av_packet_unref(&pkt);
             continue;
         }
 
-        if (pkt.dts > pkt.pts) {
-            pkt.dts = pkt.pts;
+        // 有容器只有 dts 没有 pts
+        if (pkt.pts == AV_NOPTS_VALUE) {
+            pkt.pts = pkt.dts;
         }
+        // dts 为 AV_NOPTS_VALUE 以及 dts > pts 的逻辑移除，避免影响后续重排
+        // 同时如果 dts 大于 pts，本身就是错误的，不应该出现
 
         if (in_index == video_stream_index) {
-            double t = pkt.pts * av_q2d(in_stream->time_base);
-
-            if (t > end_time) {
+            // 结束处理不要判断下一帧是不是关键帧
+            // 使用 pts 判断，pts 是整数
+            if (pkt.pts >= end_pts) {
                 av_packet_unref(&pkt);
                 break;
             }
@@ -403,7 +395,7 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
                     av_packet_unref(&pkt);
                     continue;
                 }
-
+                // 视频第一帧必须是 key frame，未开始播放时只要不是关键帧就跳过
                 video_started = true;
             }
         }
@@ -413,18 +405,6 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
         av_packet_rescale_ts(&pkt, in_stream->time_base, out_stream->time_base);
 
         pkt.pos = -1;
-
-        // DTS 修正，mkv 可能会有 dts 重复的情况
-        if (pkt.dts != AV_NOPTS_VALUE) {
-            if (last_dts != AV_NOPTS_VALUE && pkt.dts <= last_dts) {
-                pkt.dts = last_dts + 1;
-                pkt.pts = std::max(pkt.pts, pkt.dts);
-                if (pkt.pts < pkt.dts) {
-                    pkt.pts = pkt.dts;
-                }
-            }
-            last_dts = pkt.dts;
-        }
 
         if (bsf && in_index == video_stream_index) {
             // pkt becomes owned by bsf
