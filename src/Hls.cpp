@@ -205,7 +205,7 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
 
     AVPacket pkt{};
     bool video_started = false;
-    double last_dts = AV_NOPTS_VALUE;
+    std::vector<int64_t> last_dts(input_ctx->nb_streams, AV_NOPTS_VALUE);/** 每个流都有对应的 last_dts */
 
     // seek 到目标时间
     if ((ret = avformat_seek_file(
@@ -314,11 +314,6 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
         AVStream* in_stream = input_ctx->streams[in_index];
         AVStream* out_stream = output_ctx->streams[stream_map[in_index]];
 
-        if (pkt.pts == AV_NOPTS_VALUE && pkt.dts == AV_NOPTS_VALUE) {
-            av_packet_unref(&pkt);
-            continue;
-        }
-
         if (in_index == video_stream_index) {
             // 结束处理不要判断下一帧是不是关键帧
             // 使用 pts 判断，pts 是整数
@@ -337,21 +332,28 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
             }
         }
 
+        // 取对应流的 last_dts
+        int64_t& last_t = last_dts[in_index];
+
         av_packet_rescale_ts(&pkt, in_stream->time_base, out_stream->time_base);
 
-        if (pkt.dts > pkt.pts) {
+        if (pkt.dts == AV_NOPTS_VALUE && pkt.pts != AV_NOPTS_VALUE) {
+            pkt.dts = pkt.pts;
+        }
+
+        if (pkt.dts != AV_NOPTS_VALUE && pkt.pts != AV_NOPTS_VALUE && pkt.dts > pkt.pts) {
             pkt.pts =
-                pkt.dts = pkt.pts + pkt.dts + last_dts + 1
-                - FFMIN3(pkt.pts, pkt.dts, last_dts + 1)
-                - FFMAX3(pkt.pts, pkt.dts, last_dts + 1);
+                pkt.dts = pkt.pts + pkt.dts + last_t + 1
+                - FFMIN3(pkt.pts, pkt.dts, last_t + 1)
+                - FFMAX3(pkt.pts, pkt.dts, last_t + 1);
         }
 
         AVCodecParameters* codecpar = in_stream->codecpar;
         if ((codecpar->codec_type == AVMEDIA_TYPE_AUDIO || codecpar->codec_type == AVMEDIA_TYPE_VIDEO || codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE) &&
             pkt.dts != AV_NOPTS_VALUE &&
-            last_dts != AV_NOPTS_VALUE
+            last_t != AV_NOPTS_VALUE
         ) {
-            int64_t max = last_dts + !(output_ctx->oformat->flags & AVFMT_TS_NONSTRICT);
+            int64_t max = last_t + !(output_ctx->oformat->flags & AVFMT_TS_NONSTRICT);
             if (pkt.dts < max) {
                 if (pkt.pts >= pkt.dts) {
                     pkt.pts = FFMAX(pkt.pts, max);
@@ -360,7 +362,7 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
             }
         }
 
-        last_dts = pkt.dts;
+        last_t = pkt.dts;
 
         pkt.stream_index = stream_map[in_index];
 
@@ -406,7 +408,7 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
 
 cleanup:
     if (ret < 0 && !err_msg.empty()) {
-        av_log(nullptr, AV_LOG_ERROR, "%s", err_msg.c_str());
+        av_log(nullptr, AV_LOG_ERROR, "Error %s: %s\n", err_msg.c_str(), av_err2str(ret));
     }
     if (bsf) {
         av_bsf_free(&bsf);
