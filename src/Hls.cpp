@@ -205,6 +205,7 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
 
     AVPacket pkt{};
     bool video_started = false;
+    double last_dts = AV_NOPTS_VALUE;
 
     // seek 到目标时间
     if ((ret = avformat_seek_file(
@@ -299,7 +300,6 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
     // 读取和写入 packets
     while (av_read_frame(input_ctx, &pkt) >= 0) {
         int in_index = pkt.stream_index;
-        double last_dts = AV_NOPTS_VALUE;
 
         if (in_index < 0 || in_index >= (int) stream_map.size() || stream_map[in_index] < 0) {
             av_packet_unref(&pkt);
@@ -338,8 +338,6 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
         }
 
         av_packet_rescale_ts(&pkt, in_stream->time_base, out_stream->time_base);
-
-        pkt.time_base = out_stream->time_base;
 
         if (pkt.dts > pkt.pts) {
             pkt.pts =
@@ -410,17 +408,18 @@ cleanup:
     if (ret < 0 && !err_msg.empty()) {
         av_log(nullptr, AV_LOG_ERROR, "%s", err_msg.c_str());
     }
-    if (buffer) {
-        av_free(buffer);
-    }
     if (bsf) {
         av_bsf_free(&bsf);
     }
     if (output_ctx) {
         if (pb) {
             avio_close_dyn_buf(pb, &buffer);
+            pb = nullptr;
         }
         avformat_free_context(output_ctx);
+    }
+    if (buffer) {
+        av_freep(&buffer);
     }
     if (input_ctx) {
         this->releaseCtx(input_ctx);
@@ -482,7 +481,6 @@ AVFormatContext* Hls::acquireCtx() {
 }
 
 void Hls::releaseCtx(AVFormatContext* ctx) {
-    avformat_flush(ctx);
     {
         std::lock_guard<std::mutex> lock(ctx_pool_mutex);
         ctx_pool.push_back(ctx);
