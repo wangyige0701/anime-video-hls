@@ -351,11 +351,11 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
     // demux + remux 循环
     // 读取和写入 packets
     AVPacket pkt{};
-
     bool video_started = false;
 
     while (av_read_frame(input_ctx, &pkt) >= 0) {
         int in_index = pkt.stream_index;
+        double last_dts = AV_NOPTS_VALUE;
 
         if (in_index < 0 || in_index >= (int) stream_map.size() || stream_map[in_index] < 0) {
             av_packet_unref(&pkt);
@@ -375,13 +375,6 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
             continue;
         }
 
-        // 有容器只有 dts 没有 pts
-        if (pkt.pts == AV_NOPTS_VALUE) {
-            pkt.pts = pkt.dts;
-        }
-        // dts 为 AV_NOPTS_VALUE 以及 dts > pts 的逻辑移除，避免影响后续重排
-        // 同时如果 dts 大于 pts，本身就是错误的，不应该出现
-
         if (in_index == video_stream_index) {
             // 结束处理不要判断下一帧是不是关键帧
             // 使用 pts 判断，pts 是整数
@@ -400,9 +393,34 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
             }
         }
 
-        pkt.stream_index = stream_map[in_index];
-
         av_packet_rescale_ts(&pkt, in_stream->time_base, out_stream->time_base);
+
+        pkt.time_base = out_stream->time_base;
+
+        if (pkt.dts > pkt.pts) {
+            pkt.pts =
+                pkt.dts = pkt.pts + pkt.dts + last_dts + 1
+                - FFMIN3(pkt.pts, pkt.dts, last_dts + 1)
+                - FFMAX3(pkt.pts, pkt.dts, last_dts + 1);
+        }
+
+        AVCodecParameters* codecpar = in_stream->codecpar;
+        if ((codecpar->codec_type == AVMEDIA_TYPE_AUDIO || codecpar->codec_type == AVMEDIA_TYPE_VIDEO || codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE) &&
+            pkt.dts != AV_NOPTS_VALUE &&
+            last_dts != AV_NOPTS_VALUE
+        ) {
+            int64_t max = last_dts + !(output_ctx->oformat->flags & AVFMT_TS_NONSTRICT);
+            if (pkt.dts < max) {
+                if (pkt.pts >= pkt.dts) {
+                    pkt.pts = FFMAX(pkt.pts, max);
+                }
+                pkt.dts = max;
+            }
+        }
+
+        last_dts = pkt.dts;
+
+        pkt.stream_index = stream_map[in_index];
 
         pkt.pos = -1;
 
