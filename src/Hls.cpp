@@ -184,52 +184,8 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
         return segment_data;
     }
 
-    // 使用 RAII 包装器管理所有 FFmpeg 资源
-    struct FFmpegResourceGuard {
-        AVFormatContext* input_ctx;
-        AVFormatContext*& output_ctx;
-        AVIOContext*& pb;
-        AVBSFContext*& bsf;
-        uint8_t*& buffer;
-        std::function<void(AVFormatContext*)> releaseCtx;
-
-        FFmpegResourceGuard(
-            AVFormatContext* input_ctx,
-            AVFormatContext*& output_ctx,
-            AVIOContext*& pb,
-            AVBSFContext*& bsf,
-            uint8_t*& buffer,
-            std::function<void(AVFormatContext*)> releaseCtx
-        )
-            : input_ctx(input_ctx),
-            output_ctx(output_ctx),
-            pb(pb),
-            bsf(bsf),
-            buffer(buffer),
-            releaseCtx(releaseCtx) {}
-
-        ~FFmpegResourceGuard() {
-            if (buffer) {
-                av_free(buffer);
-            }
-            if (bsf) {
-                av_bsf_free(&bsf);
-            }
-            if (output_ctx) {
-                if (pb) {
-                    avio_close_dyn_buf(pb, &buffer);
-                }
-                avformat_free_context(output_ctx);
-            }
-            if (input_ctx) {
-                releaseCtx(input_ctx);
-                input_ctx = nullptr;
-            }
-        }
-
-        FFmpegResourceGuard(const FFmpegResourceGuard&) = delete;
-        FFmpegResourceGuard& operator=(const FFmpegResourceGuard&) = delete;
-    };
+    int ret;
+    std::string err_msg;
 
     // 管理资源
     AVFormatContext* input_ctx = acquireCtx();
@@ -238,52 +194,36 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
     AVBSFContext* bsf = nullptr;
     // 获取内存 buffer
     uint8_t* buffer = nullptr;
-
-    FFmpegResourceGuard guard(
-        input_ctx,
-        output_ctx,
-        pb,
-        bsf,
-        buffer,
-        [this](AVFormatContext* ctx) {
-        this->releaseCtx(ctx);
-    });
-
-    auto handleError = [&](const char* msg, int ret = 0) -> std::vector<uint8_t> {
-        if (ret < 0) {
-            char err_buf[AV_ERROR_MAX_STRING_SIZE];
-            av_strerror(ret, err_buf, sizeof(err_buf));
-            std::cerr << msg << ": " << err_buf << std::endl;
-        } else {
-            std::cerr << msg << std::endl;
-        }
-        return {};// 返回空 vector，RAII 会自动清理资源
-    };
+    AVDictionary* opts = nullptr;
 
     HlsSegment& seg = segments[index];
-
     int64_t start_pts = seg.start_pts;
     int64_t end_pts = seg.end_pts;
 
+    int stream_index = 0;
+    std::vector<int> stream_map(input_ctx->nb_streams, -1);
+
+    AVPacket pkt{};
+    bool video_started = false;
+
     // seek 到目标时间
-    if (int ret = avformat_seek_file(
+    if ((ret = avformat_seek_file(
         input_ctx,
         video_stream_index,
         INT64_MIN,
         start_pts,
         INT64_MAX,
-        AVSEEK_FLAG_BACKWARD); ret < 0) {
-        return handleError("Seek failed", ret);
+        AVSEEK_FLAG_BACKWARD)) < 0) {
+        err_msg = "Seek failed: " + std::to_string(ret);
+        goto cleanup;
     }
     avformat_flush(input_ctx);
 
     // 创建输出 ts 容器
-    if (int ret = avformat_alloc_output_context2(&output_ctx, nullptr, "mpegts", nullptr); ret < 0) {
-        return handleError("Failed to alloc output context", ret);
+    if ((ret = avformat_alloc_output_context2(&output_ctx, nullptr, "mpegts", nullptr)) < 0) {
+        err_msg = "Alloc output context failed: " + std::to_string(ret);
+        goto cleanup;
     }
-
-    int stream_index = 0;
-    std::vector<int> stream_map(input_ctx->nb_streams, -1);
 
     // 创建输出流
     for (unsigned int i = 0; i < input_ctx->nb_streams; i++) {
@@ -307,11 +247,14 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
 
         AVStream* out_stream = avformat_new_stream(output_ctx, nullptr);
         if (!out_stream) {
-            return handleError("Failed to create output stream");
+            ret = -1;
+            err_msg = "Create output stream failed: " + std::to_string(ret);
+            goto cleanup;
         }
 
-        if (int ret = avcodec_parameters_copy(out_stream->codecpar, codecpar); ret < 0) {
-            return handleError("Failed to copy codec parameters", ret);
+        if ((ret = avcodec_parameters_copy(out_stream->codecpar, codecpar)) < 0) {
+            err_msg = "Copy codec parameters failed: " + std::to_string(ret);
+            goto cleanup;
         }
 
         // 创建输出流时，设置时间基与输入流相同
@@ -320,12 +263,11 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
     }
 
     // 内存 IO
-    if (int ret = avio_open_dyn_buf(&pb); ret < 0) {
-        return handleError("Failed to open dynamic buffer", ret);
+    if ((ret = avio_open_dyn_buf(&pb)) < 0) {
+        err_msg = "Open dynamic buffer failed: " + std::to_string(ret);
+        goto cleanup;
     }
     output_ctx->pb = pb;
-
-    AVDictionary* opts = nullptr;
 
     // 关键参数：
     // - mpegts_flags=resend_headers：确保每个切片都包含完整的 header
@@ -335,24 +277,26 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
     av_dict_set(&opts, "mpegts_copyts", "1", 0);
 
     // 写 header
-    if (int ret = avformat_write_header(output_ctx, &opts); ret < 0) {
+    if ((ret = avformat_write_header(output_ctx, &opts)) < 0) {
         av_dict_free(&opts);
-        return handleError("Failed to write header", ret);
+        err_msg = "Write header failed: " + std::to_string(ret);
+        goto cleanup;
     }
     av_dict_free(&opts);
 
-    AVCodecParameters* codecpar = input_ctx->streams[video_stream_index]->codecpar;
     try {
-        setupBitstreamFilter(codecpar->codec_id, input_ctx->streams[video_stream_index], bsf);
+        setupBitstreamFilter(
+            input_ctx->streams[video_stream_index]->codecpar->codec_id,
+            input_ctx->streams[video_stream_index], bsf
+        );
     } catch (const std::exception& e) {
-        return handleError(e.what());
+        ret = -1;
+        err_msg = "Setup bitstream filter failed: " + std::string(e.what());
+        goto cleanup;
     }
 
     // demux + remux 循环
     // 读取和写入 packets
-    AVPacket pkt{};
-    bool video_started = false;
-
     while (av_read_frame(input_ctx, &pkt) >= 0) {
         int in_index = pkt.stream_index;
         double last_dts = AV_NOPTS_VALUE;
@@ -449,7 +393,10 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
     // 结束 mux
 
     // 写 trailer
-    av_write_trailer(output_ctx);
+    if ((ret = av_write_trailer(output_ctx)) < 0) {
+        err_msg = "Write trailer failed: " + std::to_string(ret);
+        goto cleanup;
+    }
 
     if (pb) {
         int size = avio_close_dyn_buf(pb, &buffer);
@@ -457,6 +404,27 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
         if (size > 0 && buffer) {
             segment_data.assign(buffer, buffer + size);
         }
+    }
+
+cleanup:
+    if (ret < 0 && !err_msg.empty()) {
+        av_log(nullptr, AV_LOG_ERROR, "%s", err_msg.c_str());
+    }
+    if (buffer) {
+        av_free(buffer);
+    }
+    if (bsf) {
+        av_bsf_free(&bsf);
+    }
+    if (output_ctx) {
+        if (pb) {
+            avio_close_dyn_buf(pb, &buffer);
+        }
+        avformat_free_context(output_ctx);
+    }
+    if (input_ctx) {
+        this->releaseCtx(input_ctx);
+        input_ctx = nullptr;
     }
 
     return segment_data;
