@@ -64,6 +64,8 @@ private:
     std::mutex ctx_pool_mutex;
     std::condition_variable pool_cv;
     int pool_size = 1;
+    int current_pool_size = 0;
+    bool shutting_down = false;
 
     /**
      * 生成指定序号的 ts 切片数据

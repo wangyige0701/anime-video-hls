@@ -106,33 +106,19 @@ Hls::Hls(const std::string& input_path, int segment_duration) : input_path(input
         }
     }
 
-    avformat_close_input(&input_ctx);
-
-    try {
-        for (int i = 0; i < pool_size; i++) {
-            AVFormatContext* ctx = nullptr;
-
-            if (avformat_open_input(&ctx, input_path.c_str(), nullptr, nullptr) < 0) {
-                throw std::runtime_error("Failed to open input file");
-            }
-
-            if (avformat_find_stream_info(ctx, nullptr) < 0) {
-                avformat_close_input(&ctx);
-                throw std::runtime_error("Failed to find stream info");
-            }
-
-            ctx_pool.push_back(ctx);
-        }
-    } catch (const std::exception& e) {
-        for (auto& ctx : ctx_pool) {
-            avformat_close_input(&ctx);
-        }
-    }
-
+    releaseCtx(input_ctx);
 }
 
 Hls::~Hls() {
-    for (auto& ctx : ctx_pool) {
+    std::vector<AVFormatContext*> ctx_pool_copy;
+    {
+        // 防止析构死锁
+        std::lock_guard<std::mutex> lock(ctx_pool_mutex);
+        shutting_down = true;
+        ctx_pool_copy.swap(ctx_pool);
+    }
+    pool_cv.notify_all();
+    for (auto& ctx : ctx_pool_copy) {
         avformat_close_input(&ctx);
     }
 };
@@ -206,6 +192,11 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
     AVPacket pkt{};
     bool video_started = false;
     std::vector<int64_t> last_dts(input_ctx->nb_streams, AV_NOPTS_VALUE);/** 每个流都有对应的 last_dts */
+
+    if (!input_ctx) {
+        err_msg = "Failed to acquire input context";
+        goto cleanup;
+    }
 
     // seek 到目标时间
     if ((ret = avformat_seek_file(
@@ -472,20 +463,63 @@ void Hls::setupBitstreamFilter(AVCodecID codec_id, AVStream* stream, AVBSFContex
 
 AVFormatContext* Hls::acquireCtx() {
     std::unique_lock<std::mutex> lock(ctx_pool_mutex);
-    pool_cv.wait(lock, [this] { return !ctx_pool.empty(); });
 
-    AVFormatContext* ctx = ctx_pool.back();
-    ctx_pool.pop_back();
+    pool_cv.wait(lock, [this] { return shutting_down || !ctx_pool.empty() || current_pool_size < pool_size; });
 
-    avformat_flush(ctx);
+    if (shutting_down) {
+        return nullptr;
+    }
+
+    if (!ctx_pool.empty()) {
+        AVFormatContext* ctx = ctx_pool.back();
+        ctx_pool.pop_back();
+        return ctx;
+    }
+
+    current_pool_size++;
+
+    lock.unlock();
+
+    int ret;
+    AVFormatContext* ctx = nullptr;
+
+    if ((ret = avformat_open_input(&ctx, input_path.c_str(), nullptr, nullptr)) < 0) {
+        {
+            std::unique_lock<std::mutex> lock2(ctx_pool_mutex);
+            current_pool_size--;
+        }
+        pool_cv.notify_one(); // 让其它线程重新判断条件
+        av_log(nullptr, AV_LOG_ERROR, "Failed to open input: %s\n", av_err2str(ret));
+        return nullptr;
+    }
+
+    if ((ret = avformat_find_stream_info(ctx, nullptr)) < 0) {
+        {
+            std::unique_lock<std::mutex> lock2(ctx_pool_mutex);
+            current_pool_size--;
+            avformat_close_input(&ctx);
+        }
+        pool_cv.notify_one();
+        av_log(nullptr, AV_LOG_ERROR, "Failed to find stream info: %s\n", av_err2str(ret));
+        return nullptr;
+    }
 
     return ctx;
 }
 
 void Hls::releaseCtx(AVFormatContext* ctx) {
+    if (!ctx) {
+        return;
+    }
+    avformat_flush(ctx);
     {
         std::lock_guard<std::mutex> lock(ctx_pool_mutex);
-        ctx_pool.push_back(ctx);
+        if (shutting_down) {
+            avformat_close_input(&ctx);
+            current_pool_size--;
+        } else {
+            ctx_pool.push_back(ctx);
+        }
     }
     pool_cv.notify_one();
 }
