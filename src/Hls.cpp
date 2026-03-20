@@ -2,15 +2,7 @@
 
 #include <Hls.h>
 
-#ifdef _WIN32
-#include <windows.h>
-#endif
-
 Hls::Hls(const std::string& input_path, int segment_duration) : input_path(input_path) {
-#ifdef _WIN32
-    SetConsoleOutputCP(CP_UTF8);
-#endif
-
     AVFormatContext* input_ctx = nullptr;
 
     if (avformat_open_input(&input_ctx, input_path.c_str(), nullptr, nullptr) < 0) {
@@ -783,13 +775,33 @@ std::string Hls::parseAss(const std::string& ass) {
     }
 
     std::string text = ass.substr(pos + 1);
+    std::string result;
+    bool is_brace = false;
 
-    // 去除样式标签
-    text = std::regex_replace(text, std::regex("\\{.*?\\}"), "");
+    for (size_t i = 0; i < text.size(); i++) {
+        char c = text[i];
 
-    // 替换换行
-    text = std::regex_replace(text, std::regex("\\\\N"), "\n");
-    text = std::regex_replace(text, std::regex("\\\\n"), "\n");
+        if (c == '{') {
+            is_brace = true;
+            continue;
+        }
+        if (c == '}') {
+            is_brace = false;
+            continue;
+        }
+        if (is_brace) {
+            continue;
+        }
+        if (c == '\\' && i + 1 < text.size()) {
+            char next = text[i + 1];
+            if (next == 'N' || next == 'n') {
+                result += '\n';
+                i++;
+                continue;
+            }
+        }
+        result += c;
+    }
 
     return text;
 }

@@ -20,7 +20,6 @@ extern "C" {
 #include <iostream>
 #include <cmath>
 #include <algorithm>
-#include <regex>
 #include <unordered_map>
 
 struct HlsSegment {
