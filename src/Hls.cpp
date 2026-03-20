@@ -2,7 +2,15 @@
 
 #include <Hls.h>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 Hls::Hls(const std::string& input_path, int segment_duration) : input_path(input_path) {
+#ifdef _WIN32
+    SetConsoleOutputCP(CP_UTF8);
+#endif
+
     AVFormatContext* input_ctx = nullptr;
 
     if (avformat_open_input(&input_ctx, input_path.c_str(), nullptr, nullptr) < 0) {
@@ -122,7 +130,6 @@ Hls::Hls(const std::string& input_path, int segment_duration) : input_path(input
             } else {
                 end = start;
             }
-            std::cout << "start " << start << " end " << end << " stream " << pkt.stream_index << std::endl;
 
             for (unsigned int i = 0; i < sub.num_rects; i++) {
                 AVSubtitleRect* rect = sub.rects[i];
@@ -243,16 +250,19 @@ Hls::Hls(const std::string& input_path, int segment_duration) : input_path(input
 
             std::ostringstream oss;
             bool has_content = false;
+            std::deque<SubtitleItem> next_items;
+            // 此处需要便利每一个字幕元素，因为有的字幕可能贯穿好几个分片
             while (!items.empty()) {
                 SubtitleItem item = items.front();
                 items.pop_front();
 
+                // 循环中把所有下一次循环需要处理的字幕都放到 next_items 中
                 if (item.end_time <= seg_start_time) {
                     continue;
                 }
                 if (item.start_time >= seg_end_time) {
-                    items.push_front(item);
-                    break;
+                    next_items.push_front(item);
+                    continue;
                 }
                 if (item.start_time < seg_start_time) {
                     item.start_time = seg_start_time;
@@ -261,21 +271,22 @@ Hls::Hls(const std::string& input_path, int segment_duration) : input_path(input
                 if (item.end_time > seg_end_time) {
                     SubtitleItem next_item = item;
                     next_item.start_time = seg_end_time;
-                    items.push_front(next_item);
+                    next_items.push_front(next_item);
 
                     item.end_time = seg_end_time;
                     if (item.end_time <= item.start_time) {
                         continue;
                     }
-                    oss << createVTT(item, seg_start_time);
-                    has_content = true;
-                    break;
+
+                    goto create_vtt;
                 }
 
                 if (item.end_time <= item.start_time) {
                     continue;
                 }
-                oss << createVTT(item, seg_start_time);
+
+            create_vtt:
+                oss << createVTT(item);
                 has_content = true;
             }
 
@@ -291,10 +302,9 @@ Hls::Hls(const std::string& input_path, int segment_duration) : input_path(input
             subtitle_segment.data.insert(subtitle_segment.data.end(), vtt.begin(), vtt.end());
             track.segments.push_back(subtitle_segment);
 
-            // for (char c : text) {
-            //     std::wcout << (wchar_t) c;
-            // }
-            // std::wcout << std::endl;
+            if (!next_items.empty()) {
+                items = std::move(next_items);
+            }
         }
     }
 
@@ -784,7 +794,7 @@ std::string Hls::parseAss(const std::string& ass) {
     return text;
 }
 
-std::string Hls::createVTT(const SubtitleItem& item, double seg_start_time, bool is_same_time) {
+std::string Hls::createVTT(const SubtitleItem& item) {
     double start_time = std::max(0.0, item.start_time);
     double end_time = std::max(0.0, item.end_time);
 

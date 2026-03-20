@@ -116,7 +116,7 @@ private:
 
     std::string normalizeSubtitleText(AVSubtitleRect* rect);
     std::string parseAss(const std::string& ass);
-    std::string createVTT(const SubtitleItem& item, double seg_start_time, bool is_same_time = false);
+    std::string createVTT(const SubtitleItem& item);
     std::string format_time(double t);
 
     AVFormatContext* acquireCtx();
