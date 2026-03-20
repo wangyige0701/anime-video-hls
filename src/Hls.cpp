@@ -769,18 +769,20 @@ std::string Hls::normalizeSubtitleText(AVSubtitleRect* rect) {
 }
 
 std::string Hls::parseAss(const std::string& ass) {
-    size_t pos = ass.rfind(",");
-    if (pos == std::string::npos) {
-        return "";
-    }
-
-    std::string text = ass.substr(pos + 1);
     std::string result;
+    int comma_count = 0;
     bool is_brace = false;
 
-    for (size_t i = 0; i < text.size(); i++) {
-        char c = text[i];
+    for (size_t i = 0; i < ass.size(); i++) {
+        char c = ass[i];
 
+        if (c == ',') {
+            if (comma_count < 9) {
+                result = "";
+                comma_count++;
+                continue;
+            }
+        }
         if (c == '{') {
             is_brace = true;
             continue;
@@ -789,21 +791,21 @@ std::string Hls::parseAss(const std::string& ass) {
             is_brace = false;
             continue;
         }
-        if (is_brace) {
-            continue;
-        }
-        if (c == '\\' && i + 1 < text.size()) {
-            char next = text[i + 1];
+        if (c == '\\' && i + 1 < ass.size()) {
+            char next = ass[i + 1];
             if (next == 'N' || next == 'n') {
                 result += '\n';
                 i++;
                 continue;
             }
         }
+        if (is_brace) {
+            continue;
+        }
         result += c;
     }
 
-    return text;
+    return result;
 }
 
 std::string Hls::createVTT(const SubtitleItem& item) {
