@@ -5,9 +5,12 @@
 
 Napi::Object HlsNapi::Init(Napi::Env env, Napi::Object exports) {
     Napi::Function ctor = DefineClass(env, "Hls", {
+        InstanceMethod("master", &HlsNapi::master),
         InstanceMethod("m3u8", &HlsNapi::m3u8),
         InstanceMethod("ts", &HlsNapi::ts),
         InstanceMethod("size", &HlsNapi::size),
+        InstanceMethod("subtitle_m3u8", &HlsNapi::subtitle_m3u8),
+        InstanceMethod("subtitle", &HlsNapi::subtitle),
     });
 
     exports.Set("Hls", ctor);
@@ -47,6 +50,18 @@ HlsNapi::~HlsNapi() {
     hls.reset();
 }
 
+Napi::Value HlsNapi::master(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+
+    std::vector<uint8_t> buffer = hls->master();
+
+    if (buffer.empty()) {
+        return env.Null();
+    }
+
+    return Napi::Buffer<uint8_t>::Copy(env, buffer.data(), buffer.size());
+}
+
 Napi::Value HlsNapi::m3u8(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
 
@@ -75,6 +90,45 @@ Napi::Value HlsNapi::ts(const Napi::CallbackInfo& info) {
     worker->Queue();
 
     return deferred.Promise();
+}
+
+Napi::Value HlsNapi::subtitle_m3u8(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+
+    if (info.Length() < 1 || !info[0].IsNumber()) {
+        Napi::TypeError::New(env, "Expected a number for stream index").ThrowAsJavaScriptException();
+        return env.Null();
+    }
+
+    int stream_index = info[0].As<Napi::Number>().Int32Value();
+
+    std::vector<uint8_t> buffer = hls->subtitle_m3u8(stream_index);
+
+    if (buffer.empty()) {
+        return env.Null();
+    }
+
+    return Napi::Buffer<uint8_t>::Copy(env, buffer.data(), buffer.size());
+}
+
+Napi::Value HlsNapi::subtitle(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+
+    if (info.Length() < 2 || !info[0].IsNumber() || !info[1].IsNumber()) {
+        Napi::TypeError::New(env, "Expected a number for stream index and a number for segment index").ThrowAsJavaScriptException();
+        return env.Null();
+    }
+
+    int stream_index = info[0].As<Napi::Number>().Int32Value();
+    int index = info[1].As<Napi::Number>().Int32Value();
+
+    std::vector<uint8_t> buffer = hls->subtitle(stream_index, index);
+
+    if (buffer.empty()) {
+        return env.Null();
+    }
+
+    return Napi::Buffer<uint8_t>::Copy(env, buffer.data(), buffer.size());
 }
 
 Napi::Value HlsNapi::size(const Napi::CallbackInfo& info) {

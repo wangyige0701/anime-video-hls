@@ -15,6 +15,13 @@ extern "C" {
 #include <functional>
 #include <mutex>
 #include <condition_variable>
+#include <sstream>
+#include <deque>
+#include <iostream>
+#include <cmath>
+#include <algorithm>
+#include <regex>
+#include <unordered_map>
 
 struct HlsSegment {
     int index;
@@ -24,6 +31,27 @@ struct HlsSegment {
 
     double start_time;
     double duration;
+};
+
+struct SubtitleItem {
+    double start_time;
+    double end_time;
+    std::string text;
+};
+
+struct SubtitleSegment {
+    int index; /** 分片序号 */
+    double start_time;/** 起始时间 */
+    double duration;/** 时长 */
+
+    std::vector<uint8_t> data; /** 字幕数据 */
+};
+
+struct SubtitleTrack {
+    int stream_index;
+    std::string language;
+    std::string name;
+    std::vector<SubtitleSegment> segments;
 };
 
 class Hls {
@@ -36,6 +64,11 @@ public:
     Hls& operator=(const Hls&) = delete;
 
     /**
+     * 生成 m3u8 主文件数据
+     */
+    std::vector<uint8_t> master();
+
+    /**
      * 生成 m3u8 列表数据
      */
     std::vector<uint8_t> m3u8();
@@ -46,9 +79,14 @@ public:
      */
     std::vector<uint8_t> ts(int index);
 
+    std::vector<uint8_t> subtitle_m3u8(int stream_index);
+
+    std::vector<uint8_t> subtitle(int stream_index, int index);
+
     int size() const { return segments.size(); }
 
 private:
+    std::string video_m3u8_name = "index";
     std::string input_path;
 
     int video_stream_index = -1;
@@ -56,8 +94,10 @@ private:
 
     double duration = 0;/** 视频时长（秒） */
 
-    std::vector<uint8_t> m3u8_cache = {};
-    std::vector<HlsSegment> segments;
+    std::vector<uint8_t> m3u8_cache = {}; /** 缓存的 m3u8 列表数据 */
+    std::vector<HlsSegment> segments; /** 视频切片信息 */
+
+    std::unordered_map<int, SubtitleTrack> subtitle_tracks; /** 字幕轨道信息 */
 
     // 解复用池
     std::vector<AVFormatContext*> ctx_pool;
@@ -73,6 +113,11 @@ private:
     std::vector<uint8_t> generateSegment(int index);
 
     void setupBitstreamFilter(AVCodecID codec_id, AVStream* stream, AVBSFContext*& bsf);
+
+    std::string normalizeSubtitleText(AVSubtitleRect* rect);
+    std::string parseAss(const std::string& ass);
+    std::string createVTT(const SubtitleItem& item, double seg_start_time, bool is_same_time = false);
+    std::string format_time(double t);
 
     AVFormatContext* acquireCtx();
     void releaseCtx(AVFormatContext* ctx);

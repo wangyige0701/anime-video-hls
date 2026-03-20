@@ -1,9 +1,6 @@
 // Hls.cpp
 
 #include <Hls.h>
-#include <iostream>
-#include <cmath>
-#include <algorithm>
 
 Hls::Hls(const std::string& input_path, int segment_duration) : input_path(input_path) {
     AVFormatContext* input_ctx = nullptr;
@@ -36,11 +33,130 @@ Hls::Hls(const std::string& input_path, int segment_duration) : input_path(input
 
     video_time_base = video_stream->time_base;
 
+    // 字幕处理
+    std::vector<int> subtitle_streams;
+    for (unsigned int i = 0; i < input_ctx->nb_streams; i++) {
+        if (input_ctx->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE) {
+            subtitle_streams.push_back(i);
+            AVStream* st = input_ctx->streams[i];
+            std::string lang = "und";
+            std::string name = lang;
+            AVDictionaryEntry* tag = av_dict_get(st->metadata, "language", NULL, 0);
+            if (tag && tag->value) {
+                lang = tag->value;
+            }
+            AVDictionaryEntry* title = av_dict_get(st->metadata, "title", NULL, 0);
+            if (title && title->value) {
+                name = title->value;
+            } else {
+                name = lang;
+            }
+
+            SubtitleTrack track;
+            track.stream_index = i;
+            track.language = lang;
+            track.name = name;
+            subtitle_tracks[i] = track;
+        }
+    }
+
+    // 为每个字幕流创建 decoder
+    std::unordered_map<int, AVCodecContext*> subtitle_decoders;
+    for (int idx : subtitle_streams) {
+        AVStream* st = input_ctx->streams[idx];
+        const AVCodec* dec = avcodec_find_decoder(st->codecpar->codec_id);
+        if (!dec) {
+            continue;
+        }
+        AVCodecContext* ctx = avcodec_alloc_context3(dec);
+        if (!ctx) {
+            continue;
+        }
+        if (avcodec_parameters_to_context(ctx, st->codecpar) < 0) {
+            avcodec_free_context(&ctx);
+            continue;
+        }
+        if (avcodec_open2(ctx, dec, NULL) < 0) {
+            avcodec_free_context(&ctx);
+            continue;
+        }
+        subtitle_decoders[idx] = ctx;
+    }
+
     AVPacket pkt{};
 
+    // deque 删元素复杂度低
+    std::unordered_map<int, std::deque<SubtitleItem>> subtitle_items;
+    std::unordered_map<std::string, int> repeat_check;
     double last_segment_time = 0;
 
     while (av_read_frame(input_ctx, &pkt) >= 0) {
+        if (subtitle_decoders.count(pkt.stream_index)) {
+            // 提取字幕信息
+            AVCodecContext* dec_ctx = subtitle_decoders[pkt.stream_index];
+            AVSubtitle sub;
+            int got = 0;
+            if (avcodec_decode_subtitle2(dec_ctx, &sub, &got, &pkt) < 0 || !got) {
+                av_packet_unref(&pkt);
+                continue;
+            }
+
+            AVStream* st = input_ctx->streams[pkt.stream_index];
+            double tb = av_q2d(st->time_base);
+            int64_t pts = pkt.pts;
+            if (pts == AV_NOPTS_VALUE) {
+                pts = pkt.dts;
+            }
+            if (pts == AV_NOPTS_VALUE) {
+                pts = 0;
+            }
+
+            double start = 0;
+            double end = 0;
+
+            if (pkt.pts != AV_NOPTS_VALUE) {
+                start = pts * tb;
+            }
+            if (pkt.duration > 0) {
+                end = start + pkt.duration * tb;
+            } else {
+                end = start;
+            }
+            std::cout << "start " << start << " end " << end << " stream " << pkt.stream_index << std::endl;
+
+            for (unsigned int i = 0; i < sub.num_rects; i++) {
+                AVSubtitleRect* rect = sub.rects[i];
+                if (!rect) {
+                    continue;
+                }
+
+                std::string txt = normalizeSubtitleText(rect);
+                if (txt.empty()) {
+                    continue;
+                }
+
+                int64_t start_ms = (int64_t) (start * 1000);
+                int64_t end_ms = (int64_t) (end * 1000);
+                std::string key = std::to_string(pkt.stream_index) + "_" + std::to_string(start_ms) + "_" + std::to_string(end_ms);
+                // 合并相同时间的字幕
+                if (repeat_check.count(key)) {
+                    SubtitleItem& item = subtitle_items[pkt.stream_index][repeat_check[key]];
+                    item.text += "\n" + txt;
+                } else {
+                    SubtitleItem item;
+                    item.start_time = start;
+                    item.end_time = end;
+                    item.text = txt;
+                    subtitle_items[pkt.stream_index].push_back(item);
+                    repeat_check[key] = subtitle_items[pkt.stream_index].size() - 1;
+                }
+            }
+
+            avsubtitle_free(&sub);
+            continue;
+        }
+
+        // 后续处理视频
         if (pkt.stream_index != video_stream_index) {
             av_packet_unref(&pkt);
             continue;
@@ -97,13 +213,93 @@ Hls::Hls(const std::string& input_path, int segment_duration) : input_path(input
         if (i + 1 < segments.size()) {
             // 直接使用下一个分片的 start_pts 作为 end_pts
             segments[i].end_pts = segments[i + 1].start_pts;
-
             segments[i].duration = std::max(0.1, (segments[i].end_pts - segments[i].start_pts) * tb);
         } else {
             segments[i].duration = std::max(0.1, duration - segments[i].start_time);
-
             segments[i].end_pts = segments[i].start_pts + static_cast<int64_t>(segments[i].duration / tb);
         }
+    }
+
+    // 字幕整理
+    for (auto& [stream_index, items] : subtitle_items) {
+        int segment_index = 0;
+        if (!subtitle_tracks.count(stream_index)) {
+            continue;
+        }
+
+        SubtitleTrack& track = subtitle_tracks[stream_index];
+        while (segment_index < segments.size()) {
+            HlsSegment seg = segments[segment_index];
+            double seg_start_time = seg.start_time;
+            double seg_end_time = seg.start_time + seg.duration;
+
+            segment_index++;
+
+            // 分片数据写入
+            SubtitleSegment subtitle_segment;
+            subtitle_segment.start_time = seg.start_time;
+            subtitle_segment.duration = seg.duration;
+            subtitle_segment.index = seg.index;
+
+            std::ostringstream oss;
+            bool has_content = false;
+            while (!items.empty()) {
+                SubtitleItem item = items.front();
+                items.pop_front();
+
+                if (item.end_time <= seg_start_time) {
+                    continue;
+                }
+                if (item.start_time >= seg_end_time) {
+                    items.push_front(item);
+                    break;
+                }
+                if (item.start_time < seg_start_time) {
+                    item.start_time = seg_start_time;
+                }
+                // 当字幕结束时间大于分片结束时间时，需要切片
+                if (item.end_time > seg_end_time) {
+                    SubtitleItem next_item = item;
+                    next_item.start_time = seg_end_time;
+                    items.push_front(next_item);
+
+                    item.end_time = seg_end_time;
+                    if (item.end_time <= item.start_time) {
+                        continue;
+                    }
+                    oss << createVTT(item, seg_start_time);
+                    has_content = true;
+                    break;
+                }
+
+                if (item.end_time <= item.start_time) {
+                    continue;
+                }
+                oss << createVTT(item, seg_start_time);
+                has_content = true;
+            }
+
+            std::ostringstream final;
+            final << "WEBVTT\n\n";
+
+            if (has_content) {
+                final << oss.str();
+            }
+
+            std::string vtt_str = final.str();
+            std::vector<uint8_t> vtt(vtt_str.begin(), vtt_str.end());
+            subtitle_segment.data.insert(subtitle_segment.data.end(), vtt.begin(), vtt.end());
+            track.segments.push_back(subtitle_segment);
+
+            // for (char c : text) {
+            //     std::wcout << (wchar_t) c;
+            // }
+            // std::wcout << std::endl;
+        }
+    }
+
+    for (auto& [_, ctx] : subtitle_decoders) {
+        avcodec_free_context(&ctx);
     }
 
     releaseCtx(input_ctx);
@@ -123,44 +319,142 @@ Hls::~Hls() {
     }
 };
 
+std::vector<uint8_t> Hls::master() {
+    auto matchCn = [&](std::string s) {
+        // 转小写
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+            return std::tolower(c);
+        });
+        std::vector<std::string> targets = { "chi", "cn", "zh" };
+
+        return std::any_of(targets.begin(), targets.end(),
+            [&](const std::string& t) {
+            return s.find(t) != std::string::npos;
+        });
+    };
+
+    std::ostringstream oss;
+    oss << "#EXTM3U\n";
+
+    std::string auto_select_lang;
+    bool is_first = true;
+    bool is_setting = false;
+
+    for (auto& [_, track] : subtitle_tracks) {
+        if (matchCn(track.language)) {
+            auto_select_lang = track.language;
+            break;
+        }
+    }
+
+    // 字幕轨道
+    for (auto& [stream_index, track] : subtitle_tracks) {
+        oss << "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"" << track.name << "\",LANGUAGE=\"" << track.language << "\","
+            << "URI=\"" << stream_index << ".m3u8\"";
+        if ((auto_select_lang.empty() && is_first) || (track.language == auto_select_lang && !is_setting)) {
+            oss << ",DEFAULT=YES";
+            is_setting = true;
+        } else {
+            oss << ",DEFAULT=NO";
+        }
+        is_first = false;
+        oss << ",AUTOSELECT=YES\n";
+    }
+
+    oss << "#EXT-X-STREAM-INF:BANDWIDTH=1000000,SUBTITLES=\"subs\"\n";
+    oss << video_m3u8_name << ".m3u8\n";
+
+    std::string str = oss.str();
+    return std::vector<uint8_t>(str.begin(), str.end());
+}
+
 std::vector<uint8_t> Hls::m3u8() {
     if (!m3u8_cache.empty()) {
         return m3u8_cache;
     }
 
     // 构建 m3u8 内容
-    std::string playlist;
+    std::ostringstream oss;
 
-    playlist += "#EXTM3U\n";
-    playlist += "#EXT-X-VERSION:3\n";
+    oss << "#EXTM3U\n";
+    oss << "#EXT-X-VERSION:3\n";
 
     int max_duration = 0;
     for (auto& seg : segments) {
         max_duration = std::max(max_duration, (int) ceil(seg.duration));
     }
 
-    playlist += "#EXT-X-TARGETDURATION:" + std::to_string(max_duration) + "\n";
-    playlist += "#EXT-X-MEDIA-SEQUENCE:0\n";
-    playlist += "#EXT-X-PLAYLIST-TYPE:VOD\n"; // 点播类型，支持拖拽
+    oss << "#EXT-X-TARGETDURATION:" + std::to_string(max_duration) + "\n";
+    oss << "#EXT-X-MEDIA-SEQUENCE:0\n";
+    oss << "#EXT-X-PLAYLIST-TYPE:VOD\n"; // 点播类型，支持拖拽
 
     for (auto& seg : segments) {
         char buf[32];
         snprintf(buf, sizeof(buf), "%.3f", seg.duration);
-        playlist += "#EXTINF:";
-        playlist += buf;
-        playlist += ",\n";
-        playlist += std::to_string(seg.index) + ".ts\n";
+        oss << "#EXTINF:" << buf << ",\n";
+        oss << std::to_string(seg.index) + ".ts\n";
     }
 
-    playlist += "#EXT-X-ENDLIST\n";
+    oss << "#EXT-X-ENDLIST\n";
 
-    m3u8_cache = std::vector<uint8_t>(playlist.begin(), playlist.end());
+    std::string str = oss.str();
+    m3u8_cache = std::vector<uint8_t>(str.begin(), str.end());
 
     return m3u8_cache;
 }
 
 std::vector<uint8_t> Hls::ts(int index) {
     return generateSegment(index);
+}
+
+std::vector<uint8_t> Hls::subtitle_m3u8(int stream_index) {
+    if (subtitle_tracks.find(stream_index) == subtitle_tracks.end()) {
+        return {};
+    }
+
+    SubtitleTrack& track = subtitle_tracks[stream_index];
+    if (track.segments.empty()) {
+        return {};
+    }
+
+    std::ostringstream oss;
+
+    oss << "#EXTM3U\n";
+    oss << "#EXT-X-VERSION:3\n";
+
+    int max_duration = 0;
+    for (auto& seg : track.segments) {
+        max_duration = std::max(max_duration, (int) ceil(seg.duration));
+    }
+
+    oss << "#EXT-X-TARGETDURATION:" + std::to_string(max_duration) + "\n";
+    oss << "#EXT-X-MEDIA-SEQUENCE:0\n";
+    oss << "#EXT-X-PLAYLIST-TYPE:VOD\n"; // 点播类型，支持拖拽
+
+    for (auto& seg : track.segments) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%.3f", seg.duration);
+        oss << "#EXTINF:" << buf << ",\n";
+        oss << stream_index << "/" << std::to_string(seg.index) + ".vtt\n";
+    }
+
+    oss << "#EXT-X-ENDLIST\n";
+
+    std::string str = oss.str();
+    return std::vector<uint8_t>(str.begin(), str.end());
+}
+
+std::vector<uint8_t> Hls::subtitle(int stream_index, int index) {
+    if (subtitle_tracks.find(stream_index) == subtitle_tracks.end()) {
+        return {};
+    }
+
+    SubtitleTrack& track = subtitle_tracks[stream_index];
+    if (index < 0 || index >= track.segments.size()) {
+        return {};
+    }
+
+    return track.segments[index].data;
 }
 
 std::vector<uint8_t> Hls::generateSegment(int index) {
@@ -175,6 +469,11 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
 
     // 管理资源
     AVFormatContext* input_ctx = acquireCtx();
+    if (!input_ctx) {
+        av_log(nullptr, AV_LOG_ERROR, "Failed to acquire input context\n");
+        return segment_data;
+    }
+
     AVFormatContext* output_ctx = nullptr;
     AVIOContext* pb = nullptr;
     AVBSFContext* bsf = nullptr;
@@ -192,11 +491,6 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
     AVPacket pkt{};
     bool video_started = false;
     std::vector<int64_t> last_dts(input_ctx->nb_streams, AV_NOPTS_VALUE);/** 每个流都有对应的 last_dts */
-
-    if (!input_ctx) {
-        err_msg = "Failed to acquire input context";
-        goto cleanup;
-    }
 
     // seek 到目标时间
     if ((ret = avformat_seek_file(
@@ -363,6 +657,7 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
             // pkt becomes owned by bsf
             // send_packet 后不应该再 unref 原 packet
             if (av_bsf_send_packet(bsf, &pkt) < 0) {
+                av_packet_unref(&pkt);
                 continue;
             }
 
@@ -459,6 +754,68 @@ void Hls::setupBitstreamFilter(AVCodecID codec_id, AVStream* stream, AVBSFContex
             throw std::runtime_error("Failed to initialize bitstream filter");
         }
     }
+}
+
+std::string Hls::normalizeSubtitleText(AVSubtitleRect* rect) {
+    if (rect->text) {
+        return rect->text;
+    }
+    if (rect->ass) {
+        return parseAss(rect->ass);
+    }
+    return "";
+}
+
+std::string Hls::parseAss(const std::string& ass) {
+    size_t pos = ass.rfind(",");
+    if (pos == std::string::npos) {
+        return "";
+    }
+
+    std::string text = ass.substr(pos + 1);
+
+    // 去除样式标签
+    text = std::regex_replace(text, std::regex("\\{.*?\\}"), "");
+
+    // 替换换行
+    text = std::regex_replace(text, std::regex("\\\\N"), "\n");
+    text = std::regex_replace(text, std::regex("\\\\n"), "\n");
+
+    return text;
+}
+
+std::string Hls::createVTT(const SubtitleItem& item, double seg_start_time, bool is_same_time) {
+    double start_time = std::max(0.0, item.start_time);
+    double end_time = std::max(0.0, item.end_time);
+
+    if (end_time - start_time < 0.001) {
+        end_time = start_time + 0.5; // 给最小显示时间
+    }
+
+    std::string text = item.text;
+
+    std::ostringstream oss;
+    oss << format_time(start_time) << " --> " << format_time(end_time) << "\n";
+
+    text.erase(std::remove(text.begin(), text.end(), '\r'), text.end());
+    // 防止多余空行
+    if (!text.empty() && text.back() == '\n') {
+        text.pop_back();
+    }
+    oss << text << "\n\n";
+
+    return oss.str();
+}
+
+std::string Hls::format_time(double t) {
+    int h = t / 3600;
+    int m = (int(t) % 3600) / 60;
+    int s = int(t) % 60;
+    int ms = int(std::round((t - int(t)) * 1000));
+
+    char buf[64];
+    sprintf(buf, "%02d:%02d:%02d.%03d", h, m, s, ms);
+    return std::string(buf);
 }
 
 AVFormatContext* Hls::acquireCtx() {
