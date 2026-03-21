@@ -11,6 +11,8 @@ Napi::Object HlsNapi::Init(Napi::Env env, Napi::Object exports) {
         InstanceMethod("size", &HlsNapi::size),
         InstanceMethod("subtitle_m3u8", &HlsNapi::subtitle_m3u8),
         InstanceMethod("subtitle", &HlsNapi::subtitle),
+
+        InstanceMethod("destroy", &HlsNapi::destroy),
     });
 
     exports.Set("Hls", ctor);
@@ -134,6 +136,11 @@ Napi::Value HlsNapi::subtitle(const Napi::CallbackInfo& info) {
 Napi::Value HlsNapi::size(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     return Napi::Number::New(env, hls->size());
+}
+
+Napi::Value HlsNapi::destroy(const Napi::CallbackInfo& info) {
+    hls.reset();
+    return info.Env().Undefined();
 }
 
 Napi::Object Init(Napi::Env env, Napi::Object exports) {

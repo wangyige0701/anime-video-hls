@@ -21,4 +21,6 @@ private:
     Napi::Value size(const Napi::CallbackInfo& info);
     Napi::Value subtitle_m3u8(const Napi::CallbackInfo& info);
     Napi::Value subtitle(const Napi::CallbackInfo& info);
+
+    Napi::Value destroy(const Napi::CallbackInfo& info);
 };

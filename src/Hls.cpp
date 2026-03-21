@@ -776,12 +776,12 @@ std::string Hls::parseAss(const std::string& ass) {
     for (size_t i = 0; i < ass.size(); i++) {
         char c = ass[i];
 
-        if (c == ',') {
-            if (comma_count < 9) {
-                result = "";
+        // 文本前面固定九个逗号，保守处理添加非大括号内容判断
+        if (comma_count < 8 && !is_brace) {
+            if (c == ',') {
                 comma_count++;
-                continue;
             }
+            continue;
         }
         if (c == '{') {
             is_brace = true;
@@ -791,6 +791,9 @@ std::string Hls::parseAss(const std::string& ass) {
             is_brace = false;
             continue;
         }
+        if (is_brace) {
+            continue;
+        }
         if (c == '\\' && i + 1 < ass.size()) {
             char next = ass[i + 1];
             if (next == 'N' || next == 'n') {
@@ -798,9 +801,6 @@ std::string Hls::parseAss(const std::string& ass) {
                 i++;
                 continue;
             }
-        }
-        if (is_brace) {
-            continue;
         }
         result += c;
     }
