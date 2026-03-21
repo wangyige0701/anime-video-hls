@@ -559,10 +559,13 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
 
     // 关键参数：
     // - mpegts_flags=resend_headers：确保每个切片都包含完整的 header
-    av_dict_set(&opts, "mpegts_flags", "resend_headers+initial_discontinuity", 0);
-    av_dict_set(&opts, "muxdelay", "0", 0);
-    av_dict_set(&opts, "muxpreload", "0", 0);
-    av_dict_set(&opts, "mpegts_copyts", "1", 0);
+    av_dict_set(&opts, "mpegts_flags", "resend_headers+initial_discontinuity", 0); // 保证任意切片都能独立播放，initial_discontinuity 表示时间戳可能不连续
+    // - 独立分片不需要 muxer 做长时间缓存
+    // - 前端按需请求
+    // - 减少首帧延迟
+    av_dict_set(&opts, "muxdelay", "0", 0); // 控制 muxer 缓冲数据的时间，0 表示尽快写 packet
+    av_dict_set(&opts, "muxpreload", "0", 0); // 控制 muxer 在开始写之前预加载多少数据，0 表示立刻开始写
+    // av_dict_set(&opts, "mpegts_copyts", "1", 0); // 使用输入的时间戳，不做调整
 
     // 写 header
     if ((ret = avformat_write_header(output_ctx, &opts)) < 0) {
