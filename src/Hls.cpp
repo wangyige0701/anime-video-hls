@@ -442,7 +442,7 @@ std::vector<uint8_t> Hls::subtitle_m3u8(int stream_index) {
         char buf[32];
         snprintf(buf, sizeof(buf), "%.3f", seg.duration);
         oss << "#EXTINF:" << buf << ",\n";
-        oss << stream_index << "/" << std::to_string(seg.index) + ".vtt\n";
+        oss << std::to_string(seg.index) + ".vtt\n";
     }
 
     oss << "#EXT-X-ENDLIST\n";
