@@ -55,7 +55,7 @@ struct SubtitleTrack {
 
 class Hls {
 public:
-    Hls(const std::string& input_path, int segment_duration = 4);
+    Hls(const std::string& input_path, int segment_duration = 4, std::string media_m3u8_name = "media", std::string subtitle_m3u8_name = "subtitle");
     ~Hls();
 
     // 禁止拷贝
@@ -70,7 +70,7 @@ public:
     /**
      * 生成 m3u8 列表数据
      */
-    std::vector<uint8_t> m3u8();
+    std::vector<uint8_t> media_m3u8();
 
     /**
      * 生成 ts 切片数据，每次调用需要重新打开输入文件，防止多线程竞争
@@ -85,7 +85,8 @@ public:
     int size() const { return segments.size(); }
 
 private:
-    std::string video_m3u8_name = "index";
+    std::string media_m3u8_name = "media";
+    std::string subtitle_m3u8_name = "subtitle";
     std::string input_path;
 
     int video_stream_index = -1;

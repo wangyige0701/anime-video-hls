@@ -2,7 +2,12 @@
 
 #include <Hls.h>
 
-Hls::Hls(const std::string& input_path, int segment_duration) : input_path(input_path) {
+Hls::Hls(
+    const std::string& input_path,
+    int segment_duration,
+    std::string media_m3u8_name,
+    std::string subtitle_m3u8_name
+) : input_path(input_path), media_m3u8_name(media_m3u8_name), subtitle_m3u8_name(subtitle_m3u8_name) {
     AVFormatContext* input_ctx = nullptr;
 
     if (avformat_open_input(&input_ctx, input_path.c_str(), nullptr, nullptr) < 0) {
@@ -352,7 +357,7 @@ std::vector<uint8_t> Hls::master() {
     // 字幕轨道
     for (auto& [stream_index, track] : subtitle_tracks) {
         oss << "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"" << track.name << "\",LANGUAGE=\"" << track.language << "\","
-            << "URI=\"" << stream_index << ".m3u8\"";
+            << "URI=\"" << stream_index << "/" << subtitle_m3u8_name << ".m3u8\"";
         if ((auto_select_lang.empty() && is_first) || (track.language == auto_select_lang && !is_setting)) {
             oss << ",DEFAULT=YES";
             is_setting = true;
@@ -364,13 +369,13 @@ std::vector<uint8_t> Hls::master() {
     }
 
     oss << "#EXT-X-STREAM-INF:BANDWIDTH=1000000,SUBTITLES=\"subs\"\n";
-    oss << video_m3u8_name << ".m3u8\n";
+    oss << media_m3u8_name << ".m3u8\n";
 
     std::string str = oss.str();
     return std::vector<uint8_t>(str.begin(), str.end());
 }
 
-std::vector<uint8_t> Hls::m3u8() {
+std::vector<uint8_t> Hls::media_m3u8() {
     if (!m3u8_cache.empty()) {
         return m3u8_cache;
     }

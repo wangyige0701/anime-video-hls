@@ -5,10 +5,10 @@
 
 Napi::Object HlsNapi::Init(Napi::Env env, Napi::Object exports) {
     Napi::Function ctor = DefineClass(env, "Hls", {
-        InstanceMethod("master", &HlsNapi::master),
-        InstanceMethod("m3u8", &HlsNapi::m3u8),
-        InstanceMethod("ts", &HlsNapi::ts),
         InstanceMethod("size", &HlsNapi::size),
+        InstanceMethod("master", &HlsNapi::master),
+        InstanceMethod("media_m3u8", &HlsNapi::media_m3u8),
+        InstanceMethod("ts", &HlsNapi::ts),
         InstanceMethod("subtitle_m3u8", &HlsNapi::subtitle_m3u8),
         InstanceMethod("subtitle", &HlsNapi::subtitle),
 
@@ -45,7 +45,24 @@ HlsNapi::HlsNapi(const Napi::CallbackInfo& info) : Napi::ObjectWrap<HlsNapi>(inf
         return;
     }
 
-    hls = std::make_unique<Hls>(path, static_cast<int>(duration));
+    if (info.Length() == 3 && info[2].IsObject()) {
+        Napi::Object options = info[2].As<Napi::Object>();
+
+        std::string media_m3u8_name = "media";
+        std::string subtitle_m3u8_name = "subtitle";
+
+        if (options.Has("mediaM3u8Name") && options.Get("mediaM3u8Name").IsString()) {
+            media_m3u8_name = options.Get("mediaM3u8Name").As<Napi::String>().Utf8Value();
+        }
+
+        if (options.Has("subtitleM3u8Name") && options.Get("subtitleM3u8Name").IsString()) {
+            subtitle_m3u8_name = options.Get("subtitleM3u8Name").As<Napi::String>().Utf8Value();
+        }
+
+        hls = std::make_unique<Hls>(path, static_cast<int>(duration), media_m3u8_name, subtitle_m3u8_name);
+    } else {
+        hls = std::make_unique<Hls>(path, static_cast<int>(duration));
+    }
 }
 
 HlsNapi::~HlsNapi() {
@@ -64,10 +81,10 @@ Napi::Value HlsNapi::master(const Napi::CallbackInfo& info) {
     return Napi::Buffer<uint8_t>::Copy(env, buffer.data(), buffer.size());
 }
 
-Napi::Value HlsNapi::m3u8(const Napi::CallbackInfo& info) {
+Napi::Value HlsNapi::media_m3u8(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
 
-    std::vector<uint8_t> buffer = hls->m3u8();
+    std::vector<uint8_t> buffer = hls->media_m3u8();
 
     if (buffer.empty()) {
         return env.Null();
