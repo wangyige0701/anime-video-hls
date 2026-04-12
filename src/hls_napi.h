@@ -15,10 +15,10 @@ public:
 private:
     std::unique_ptr<Hls> hls;
 
-    Napi::Value master(const Napi::CallbackInfo& info);
-    Napi::Value m3u8(const Napi::CallbackInfo& info);
-    Napi::Value ts(const Napi::CallbackInfo& info);
     Napi::Value size(const Napi::CallbackInfo& info);
+    Napi::Value master(const Napi::CallbackInfo& info);
+    Napi::Value media_m3u8(const Napi::CallbackInfo& info);
+    Napi::Value ts(const Napi::CallbackInfo& info);
     Napi::Value subtitle_m3u8(const Napi::CallbackInfo& info);
     Napi::Value subtitle(const Napi::CallbackInfo& info);
 
