@@ -25,8 +25,8 @@ HlsNapi::HlsNapi(const Napi::CallbackInfo& info) : Napi::ObjectWrap<HlsNapi>(inf
         return;
     }
 
-    if (info.Length() == 2 && !info[1].IsNumber()) {
-        Napi::TypeError::New(info.Env(), "Expected a number for target duration").ThrowAsJavaScriptException();
+    if (info.Length() >= 2 && !info[1].IsObject()) {
+        Napi::TypeError::New(info.Env(), "Expected an object for options").ThrowAsJavaScriptException();
         return;
     }
 
@@ -37,19 +37,21 @@ HlsNapi::HlsNapi(const Napi::CallbackInfo& info) : Napi::ObjectWrap<HlsNapi>(inf
     std::string path = inputPath.Utf8Value();
 
     // 切片时长
-    Napi::Number targetDuration = info.Length() > 1 ? info[1].As<Napi::Number>() : Napi::Number::New(env, 2);
-    int64_t duration = targetDuration.Int64Value();
+    int64_t duration = 2;
+    std::string media_m3u8_name = "media";
+    std::string subtitle_m3u8_name = "subtitle";
 
-    if (duration < 1) {
-        Napi::TypeError::New(env, "Target duration must be greater than or equal to 1").ThrowAsJavaScriptException();
-        return;
-    }
+    if (info.Length() >= 2) {
+        Napi::Object options = info[1].As<Napi::Object>();
 
-    if (info.Length() == 3 && info[2].IsObject()) {
-        Napi::Object options = info[2].As<Napi::Object>();
-
-        std::string media_m3u8_name = "media";
-        std::string subtitle_m3u8_name = "subtitle";
+        if (options.Has("segmentMinDuration")) {
+            Napi::Value segmentMinDuration = options.Get("segmentMinDuration");
+            if (!segmentMinDuration.IsNumber()) {
+                Napi::TypeError::New(env, "Expected a number for options.segmentMinDuration").ThrowAsJavaScriptException();
+                return;
+            }
+            duration = segmentMinDuration.As<Napi::Number>().Int64Value();
+        }
 
         if (options.Has("mediaM3u8Name") && options.Get("mediaM3u8Name").IsString()) {
             media_m3u8_name = options.Get("mediaM3u8Name").As<Napi::String>().Utf8Value();
@@ -58,11 +60,14 @@ HlsNapi::HlsNapi(const Napi::CallbackInfo& info) : Napi::ObjectWrap<HlsNapi>(inf
         if (options.Has("subtitleM3u8Name") && options.Get("subtitleM3u8Name").IsString()) {
             subtitle_m3u8_name = options.Get("subtitleM3u8Name").As<Napi::String>().Utf8Value();
         }
-
-        hls = std::make_unique<Hls>(path, static_cast<int>(duration), media_m3u8_name, subtitle_m3u8_name);
-    } else {
-        hls = std::make_unique<Hls>(path, static_cast<int>(duration));
     }
+
+    if (duration < 1) {
+        Napi::TypeError::New(env, "options.segmentMinDuration must be greater than or equal to 1").ThrowAsJavaScriptException();
+        return;
+    }
+
+    hls = std::make_unique<Hls>(path, static_cast<int>(duration), media_m3u8_name, subtitle_m3u8_name);
 }
 
 HlsNapi::~HlsNapi() {
