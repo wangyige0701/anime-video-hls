@@ -112,7 +112,7 @@ private:
      */
     std::vector<uint8_t> generateSegment(int index);
 
-    void setupBitstreamFilter(AVCodecID codec_id, AVStream* stream, AVBSFContext*& bsf);
+    bool setupBitstreamFilter(AVCodecID codec_id, AVStream* stream, AVBSFContext*& bsf);
 
     std::string normalizeSubtitleText(AVSubtitleRect* rect);
     std::string parseAss(const std::string& ass);

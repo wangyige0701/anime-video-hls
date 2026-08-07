@@ -2,6 +2,63 @@
 
 #include <Hls.h>
 
+namespace {
+
+std::string ffError(int ret) {
+    char err[AV_ERROR_MAX_STRING_SIZE] = {0};
+    av_strerror(ret, err, sizeof(err));
+    return std::string(err);
+}
+
+bool isTsAudioCodec(AVCodecID codec_id) {
+    switch (codec_id) {
+        case AV_CODEC_ID_AAC:
+        case AV_CODEC_ID_MP2:
+        case AV_CODEC_ID_MP3:
+        case AV_CODEC_ID_AC3:
+        case AV_CODEC_ID_EAC3:
+        case AV_CODEC_ID_DTS:
+        case AV_CODEC_ID_TRUEHD:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool shouldMuxToTs(const AVCodecParameters* codecpar, bool is_primary_video) {
+    if (!codecpar) {
+        return false;
+    }
+
+    if (codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+        return is_primary_video;
+    }
+
+    if (codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
+        return isTsAudioCodec(codecpar->codec_id);
+    }
+
+    return false;
+}
+
+void copyStreamProperties(AVStream* out_stream, AVStream* in_stream) {
+    out_stream->time_base = in_stream->time_base;
+    out_stream->avg_frame_rate = in_stream->avg_frame_rate;
+    out_stream->r_frame_rate = in_stream->r_frame_rate;
+    out_stream->sample_aspect_ratio = in_stream->sample_aspect_ratio;
+    out_stream->start_time = AV_NOPTS_VALUE;
+    av_dict_copy(&out_stream->metadata, in_stream->metadata, 0);
+}
+
+double subtitleTimeBase(AVStream* st, int64_t pts) {
+    if (!st || pts == AV_NOPTS_VALUE) {
+        return 0;
+    }
+    return pts * av_q2d(st->time_base);
+}
+
+}
+
 Hls::Hls(
     const std::string& input_path,
     int segment_duration,
@@ -116,16 +173,14 @@ Hls::Hls(
                 pts = 0;
             }
 
-            double start = 0;
-            double end = 0;
+            double packet_start = subtitleTimeBase(st, pts);
+            double start = packet_start + sub.start_display_time / 1000.0;
+            double end = start;
 
-            if (pkt.pts != AV_NOPTS_VALUE) {
-                start = pts * tb;
-            }
-            if (pkt.duration > 0) {
-                end = start + pkt.duration * tb;
-            } else {
-                end = start;
+            if (sub.end_display_time > sub.start_display_time) {
+                end = packet_start + sub.end_display_time / 1000.0;
+            } else if (pkt.duration > 0) {
+                end = packet_start + pkt.duration * tb;
             }
 
             for (unsigned int i = 0; i < sub.num_rects; i++) {
@@ -157,6 +212,7 @@ Hls::Hls(
             }
 
             avsubtitle_free(&sub);
+            av_packet_unref(&pkt);
             continue;
         }
 
@@ -471,7 +527,7 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
         return segment_data;
     }
 
-    int ret;
+    int ret = 0;
     std::string err_msg;
 
     // 管理资源
@@ -523,19 +579,8 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
         AVStream* in_stream = input_ctx->streams[i];
         AVCodecParameters* codecpar = in_stream->codecpar;
 
-        if (codecpar->codec_type != AVMEDIA_TYPE_VIDEO &&
-            codecpar->codec_type != AVMEDIA_TYPE_AUDIO) {
+        if (!shouldMuxToTs(codecpar, i == (unsigned int) video_stream_index)) {
             continue;
-        }
-
-        if (in_stream->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
-            AVCodecID acodec = codecpar->codec_id;
-            // 过滤 ts 不支持的音频 codec
-            if (acodec != AV_CODEC_ID_AAC &&
-                acodec != AV_CODEC_ID_MP3 &&
-                acodec != AV_CODEC_ID_AC3) {
-                continue;
-            }
         }
 
         AVStream* out_stream = avformat_new_stream(output_ctx, nullptr);
@@ -551,7 +596,7 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
         }
 
         // 创建输出流时，设置时间基与输入流相同
-        out_stream->time_base = in_stream->time_base;
+        copyStreamProperties(out_stream, in_stream);
         stream_map[i] = stream_index++;
     }
 
@@ -689,6 +734,18 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
     // 结束 mux
 
     // 写 trailer
+    if (bsf) {
+        av_bsf_send_packet(bsf, nullptr);
+        while (av_bsf_receive_packet(bsf, &pkt) == 0) {
+            pkt.stream_index = stream_map[video_stream_index];
+            if (av_interleaved_write_frame(output_ctx, &pkt) < 0) {
+                av_packet_unref(&pkt);
+                break;
+            }
+            av_packet_unref(&pkt);
+        }
+    }
+
     if ((ret = av_write_trailer(output_ctx)) < 0) {
         err_msg = "Write trailer failed: " + std::to_string(ret);
         goto cleanup;
@@ -727,7 +784,7 @@ cleanup:
     return segment_data;
 }
 
-void Hls::setupBitstreamFilter(AVCodecID codec_id, AVStream* stream, AVBSFContext*& bsf) {
+bool Hls::setupBitstreamFilter(AVCodecID codec_id, AVStream* stream, AVBSFContext*& bsf) {
     // 初始化 h264 bitstream filter
     const AVBitStreamFilter* filter = nullptr;
 
@@ -743,27 +800,33 @@ void Hls::setupBitstreamFilter(AVCodecID codec_id, AVStream* stream, AVBSFContex
             filter = nullptr;
             break;
         default:
-            throw std::runtime_error("Unsupported codec: " +
-                                 std::string(avcodec_get_name(codec_id)));
+            return false;
     }
 
-    if (filter) {
-        if (av_bsf_alloc(filter, &bsf) < 0) {
-            throw std::runtime_error("Failed to allocate bitstream filter");
-        }
-
-        if (avcodec_parameters_copy(bsf->par_in, stream->codecpar) < 0) {
-            av_bsf_free(&bsf);
-            throw std::runtime_error("Failed to copy codec parameters");
-        }
-
-        bsf->time_base_in = stream->time_base;
-
-        if (av_bsf_init(bsf) < 0) {
-            av_bsf_free(&bsf);
-            throw std::runtime_error("Failed to initialize bitstream filter");
-        }
+    if (!filter) {
+        return false;
     }
+
+    int ret = av_bsf_alloc(filter, &bsf);
+    if (ret < 0) {
+        throw std::runtime_error("Failed to allocate bitstream filter: " + ffError(ret));
+    }
+
+    ret = avcodec_parameters_copy(bsf->par_in, stream->codecpar);
+    if (ret < 0) {
+        av_bsf_free(&bsf);
+        throw std::runtime_error("Failed to copy codec parameters: " + ffError(ret));
+    }
+
+    bsf->time_base_in = stream->time_base;
+
+    ret = av_bsf_init(bsf);
+    if (ret < 0) {
+        av_bsf_free(&bsf);
+        throw std::runtime_error("Failed to initialize bitstream filter: " + ffError(ret));
+    }
+
+    return true;
 }
 
 std::string Hls::normalizeSubtitleText(AVSubtitleRect* rect) {
@@ -778,10 +841,20 @@ std::string Hls::normalizeSubtitleText(AVSubtitleRect* rect) {
 
 std::string Hls::parseAss(const std::string& ass) {
     std::string result;
-    int comma_count = 0;
+    size_t text_start = 0;
+    int skip_commas = ass.rfind("Dialogue:", 0) == 0 ? 9 : 8;
+    int seen_commas = 0;
+    for (size_t i = 0; i < ass.size(); i++) {
+        if (ass[i] == ',' && ++seen_commas == skip_commas) {
+            text_start = i + 1;
+            break;
+        }
+    }
+
+    int comma_count = 8;
     bool is_brace = false;
 
-    for (size_t i = 0; i < ass.size(); i++) {
+    for (size_t i = text_start; i < ass.size(); i++) {
         char c = ass[i];
 
         // 文本前面固定九个逗号，保守处理添加非大括号内容判断
@@ -806,6 +879,11 @@ std::string Hls::parseAss(const std::string& ass) {
             char next = ass[i + 1];
             if (next == 'N' || next == 'n') {
                 result += '\n';
+                i++;
+                continue;
+            }
+            if (next == 'h') {
+                result += ' ';
                 i++;
                 continue;
             }
