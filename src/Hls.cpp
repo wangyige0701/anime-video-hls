@@ -4,12 +4,15 @@
 
 namespace {
 
+// FFmpeg 的很多 API 返回负数错误码；av_strerror 可以把它转成人能看懂的错误文本。
 std::string ffError(int ret) {
     char err[AV_ERROR_MAX_STRING_SIZE] = {0};
     av_strerror(ret, err, sizeof(err));
     return std::string(err);
 }
 
+// MPEG-TS 容器并不是任意音频编码都能直接封装。
+// 这里列出常见且 TS muxer 支持度较好的音频编码；不在列表里的音频流会被跳过，避免写 header 或 packet 时失败。
 bool isTsAudioCodec(AVCodecID codec_id) {
     switch (codec_id) {
         case AV_CODEC_ID_AAC:
@@ -21,10 +24,13 @@ bool isTsAudioCodec(AVCodecID codec_id) {
         case AV_CODEC_ID_TRUEHD:
             return true;
         default:
+            // 其他音频编码暂不直接写入 TS，避免 muxer 在写 header 或 packet 时失败。
             return false;
     }
 }
 
+// 本项目的 ts 分片只承载“主视频流 + 可进入 TS 的音频流”。
+// 字幕流单独转成 WebVTT 分片，不混进 MPEG-TS，方便 HLS 通过 EXT-X-MEDIA 引用。
 bool shouldMuxToTs(const AVCodecParameters* codecpar, bool is_primary_video) {
     if (!codecpar) {
         return false;
@@ -41,6 +47,8 @@ bool shouldMuxToTs(const AVCodecParameters* codecpar, bool is_primary_video) {
     return false;
 }
 
+// avcodec_parameters_copy 只复制编码参数；time_base、帧率、SAR、metadata 属于 AVStream 层面的信息。
+// remux 时补齐这些字段，可以减少播放器遇到时间戳、画面比例或轨道信息异常的概率。
 void copyStreamProperties(AVStream* out_stream, AVStream* in_stream) {
     out_stream->time_base = in_stream->time_base;
     out_stream->avg_frame_rate = in_stream->avg_frame_rate;
@@ -50,6 +58,8 @@ void copyStreamProperties(AVStream* out_stream, AVStream* in_stream) {
     av_dict_copy(&out_stream->metadata, in_stream->metadata, 0);
 }
 
+// pts 是流自己的时间单位，必须乘以 time_base 才能得到秒。
+// 字幕时间也遵守这个规则；后续再叠加字幕事件内部的 display_time。
 double subtitleTimeBase(AVStream* st, int64_t pts) {
     if (!st || pts == AV_NOPTS_VALUE) {
         return 0;
@@ -67,16 +77,19 @@ Hls::Hls(
 ) : input_path(input_path), media_m3u8_name(media_m3u8_name), subtitle_m3u8_name(subtitle_m3u8_name) {
     AVFormatContext* input_ctx = nullptr;
 
+    // 打开输入容器。这里的容器可以是 mp4/mkv/flv 等，FFmpeg 会根据文件探测 demuxer。
     if (avformat_open_input(&input_ctx, input_path.c_str(), nullptr, nullptr) < 0) {
         throw std::runtime_error("Failed to open input file");
     }
 
+    // 读取流信息，例如视频/音频/字幕轨、时长、time_base、codecpar 等。
     if (avformat_find_stream_info(input_ctx, nullptr) < 0) {
         avformat_close_input(&input_ctx);
         throw std::runtime_error("Failed to find stream info");
     }
 
     // 找到 video stream
+    // 找到最合适的视频流；后面用它的关键帧作为 HLS 分片边界。
     video_stream_index = av_find_best_stream(input_ctx, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
 
     if (video_stream_index < 0) {
@@ -87,6 +100,7 @@ Hls::Hls(
     AVStream* video_stream = input_ctx->streams[video_stream_index];
 
     // 很多视频 input_ctx->duration == AV_NOPTS_VALUE
+    // 有些容器级时长 input_ctx->duration 不可靠，优先使用视频流自己的 duration。
     if (video_stream->duration != AV_NOPTS_VALUE) {
         duration = video_stream->duration * av_q2d(video_stream->time_base);
     } else {
@@ -96,6 +110,7 @@ Hls::Hls(
     video_time_base = video_stream->time_base;
 
     // 字幕处理
+    // 扫描字幕流：这里只记录轨道信息，实际字幕文本会在下面通过 decoder 解出来。
     std::vector<int> subtitle_streams;
     for (unsigned int i = 0; i < input_ctx->nb_streams; i++) {
         if (input_ctx->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE) {
@@ -123,6 +138,7 @@ Hls::Hls(
     }
 
     // 为每个字幕流创建 decoder
+    // 为每个字幕流创建 decoder。文本字幕、ASS、mov_text 等最终都尝试归一化为 WebVTT 文本。
     std::unordered_map<int, AVCodecContext*> subtitle_decoders;
     for (int idx : subtitle_streams) {
         AVStream* st = input_ctx->streams[idx];
@@ -152,9 +168,12 @@ Hls::Hls(
     std::unordered_map<std::string, int> repeat_check;
     double last_segment_time = 0;
 
+    // demux + remux 循环：从输入容器读 packet，再写入输出容器。
+    // 这里不解码帧，也不重新编码；只是换容器和必要的码流格式。
     while (av_read_frame(input_ctx, &pkt) >= 0) {
         if (subtitle_decoders.count(pkt.stream_index)) {
             // 提取字幕信息
+            // 字幕 packet 不能直接给浏览器播放，需要先解码成 AVSubtitle，再转成 WebVTT 文本。
             AVCodecContext* dec_ctx = subtitle_decoders[pkt.stream_index];
             AVSubtitle sub;
             int got = 0;
@@ -173,7 +192,10 @@ Hls::Hls(
                 pts = 0;
             }
 
+            // packet_start 是字幕包在全片时间轴上的起点，单位从 pts/time_base 换算成秒。
             double packet_start = subtitleTimeBase(st, pts);
+            // start_display_time/end_display_time 是字幕事件相对 packet_start 的毫秒偏移。
+            // 优先使用它们，比只看 pkt.duration 更适合 ASS、SRT、mov_text 等字幕格式。
             double start = packet_start + sub.start_display_time / 1000.0;
             double end = start;
 
@@ -197,6 +219,7 @@ Hls::Hls(
                 int64_t start_ms = (int64_t) (start * 1000);
                 int64_t end_ms = (int64_t) (end * 1000);
                 std::string key = std::to_string(pkt.stream_index) + "_" + std::to_string(start_ms) + "_" + std::to_string(end_ms);
+                // 同一时间段可能有多块字幕矩形，例如双语字幕或分层 ASS；合并成一个 cue。
                 // 合并相同时间的字幕
                 if (repeat_check.count(key)) {
                     SubtitleItem& item = subtitle_items[pkt.stream_index][repeat_check[key]];
@@ -211,6 +234,7 @@ Hls::Hls(
                 }
             }
 
+            // AVSubtitle 内部可能持有动态分配的 rect/text，需要显式释放；packet 也要 unref。
             avsubtitle_free(&sub);
             av_packet_unref(&pkt);
             continue;
@@ -231,9 +255,11 @@ Hls::Hls(
             continue;
         }
 
+        // 视频包的 pts 同样要乘以视频流 time_base，才能得到真实秒数。
         double time_sec = pts * av_q2d(video_time_base);
 
         // 只在关键帧切片
+        // HLS 分片最好从关键帧开始，否则播放器解码一个新 ts 时可能缺少参考帧而花屏或黑屏。
         if (!(pkt.flags & AV_PKT_FLAG_KEY)) {
             av_packet_unref(&pkt);
             continue;
@@ -267,11 +293,13 @@ Hls::Hls(
         av_packet_unref(&pkt);
     }
 
+    // 前面只记录了每段的起点；这里用“下一段起点”反推当前段终点和时长。
     double tb = av_q2d(video_time_base);
 
     for (size_t i = 0; i < segments.size(); i++) {
         if (i + 1 < segments.size()) {
             // 直接使用下一个分片的 start_pts 作为 end_pts
+            // 分片边界使用 pts 计算，比纯 double 秒数更贴近原始媒体时间轴。
             segments[i].end_pts = segments[i + 1].start_pts;
             segments[i].duration = std::max(0.1, (segments[i].end_pts - segments[i].start_pts) * tb);
         } else {
@@ -281,6 +309,7 @@ Hls::Hls(
     }
 
     // 字幕整理
+    // 字幕分片与视频分片共用同一组 segments，这样播放器请求同一序号时，字幕和视频时间轴能对齐。
     for (auto& [stream_index, items] : subtitle_items) {
         int segment_index = 0;
         if (!subtitle_tracks.count(stream_index)) {
@@ -304,6 +333,7 @@ Hls::Hls(
             std::ostringstream oss;
             bool has_content = false;
             std::deque<SubtitleItem> next_items;
+            // 一条字幕可能跨越多个视频分片，需要把它截断，并把剩余部分放到 next_items 交给下一段继续处理。
             // 此处需要便利每一个字幕元素，因为有的字幕可能贯穿好几个分片
             while (!items.empty()) {
                 SubtitleItem item = items.front();
@@ -531,14 +561,19 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
     std::string err_msg;
 
     // 管理资源
+    // 从输入上下文池借一个 AVFormatContext。
+    // AVFormatContext 内部有读指针和缓存状态，不能让多个线程同时 seek/read 同一个实例。
     AVFormatContext* input_ctx = acquireCtx();
     if (!input_ctx) {
         av_log(nullptr, AV_LOG_ERROR, "Failed to acquire input context\n");
         return segment_data;
     }
 
+    // output_ctx 是输出容器上下文，这里会被配置成 mpegts muxer。
     AVFormatContext* output_ctx = nullptr;
     AVIOContext* pb = nullptr;
+    // bsf 是 bitstream filter 的缩写，中文可以理解为“码流过滤器”。
+    // 它不解码/重编码，只改写压缩后的裸码流格式，例如把 MP4 里的 H.264 转成 TS 常用的 Annex B。
     AVBSFContext* bsf = nullptr;
     // 获取内存 buffer
     uint8_t* buffer = nullptr;
@@ -549,13 +584,17 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
     int64_t end_pts = seg.end_pts;
 
     int stream_index = 0;
+    // stream_map 记录输入流 index 到输出流 index 的映射；值为 -1 表示该输入流不写入 ts。
     std::vector<int> stream_map(input_ctx->nb_streams, -1);
 
     AVPacket pkt{};
     bool video_started = false;
+    // DTS 是解码时间戳，mpegts 对 DTS 单调递增比较敏感；这里按流记录上一个 DTS 用于兜底修正。
     std::vector<int64_t> last_dts(input_ctx->nb_streams, AV_NOPTS_VALUE);/** 每个流都有对应的 last_dts */
 
     // seek 到目标时间
+    // seek 到当前分片的起始 pts。AVSEEK_FLAG_BACKWARD 表示允许退到前一个关键帧，
+    // 这样后面能从关键帧开始写出独立可播放的 ts。
     if ((ret = avformat_seek_file(
         input_ctx,
         video_stream_index,
@@ -569,6 +608,7 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
     avformat_flush(input_ctx);
 
     // 创建输出 ts 容器
+    // 创建 MPEG-TS 输出容器；这里没有输出文件名，因为后面会接内存 IO。
     if ((ret = avformat_alloc_output_context2(&output_ctx, nullptr, "mpegts", nullptr)) < 0) {
         err_msg = "Alloc output context failed: " + std::to_string(ret);
         goto cleanup;
@@ -579,6 +619,7 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
         AVStream* in_stream = input_ctx->streams[i];
         AVCodecParameters* codecpar = in_stream->codecpar;
 
+        // 这里只 remux 主视频流和 TS 支持的音频流；字幕走 WebVTT，不进入 ts。
         if (!shouldMuxToTs(codecpar, i == (unsigned int) video_stream_index)) {
             continue;
         }
@@ -590,6 +631,7 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
             goto cleanup;
         }
 
+        // 转封装的核心是复制编码参数并换容器，不做 decode/encode，所以速度快且不损画质。
         if ((ret = avcodec_parameters_copy(out_stream->codecpar, codecpar)) < 0) {
             err_msg = "Copy codec parameters failed: " + std::to_string(ret);
             goto cleanup;
@@ -601,6 +643,7 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
     }
 
     // 内存 IO
+    // 打开 FFmpeg 的动态内存 buffer；muxer 写出的 ts 数据会落到内存里，最后转成 Node Buffer 返回。
     if ((ret = avio_open_dyn_buf(&pb)) < 0) {
         err_msg = "Open dynamic buffer failed: " + std::to_string(ret);
         goto cleanup;
@@ -609,15 +652,18 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
 
     // 关键参数：
     // - mpegts_flags=resend_headers：确保每个切片都包含完整的 header
+    // resend_headers 会重复写 PAT/PMT 等节目表信息；initial_discontinuity 告诉播放器该片段可能不是连续录制出来的。
     av_dict_set(&opts, "mpegts_flags", "resend_headers+initial_discontinuity", 0); // 保证任意切片都能独立播放，initial_discontinuity 表示时间戳可能不连续
     // - 独立分片不需要 muxer 做长时间缓存
     // - 前端按需请求
     // - 减少首帧延迟
+    // muxdelay/muxpreload 设为 0，尽量减少 muxer 为交织音视频而等待的时间。
     av_dict_set(&opts, "muxdelay", "0", 0); // 控制 muxer 缓冲数据的时间，0 表示尽快写 packet
     av_dict_set(&opts, "muxpreload", "0", 0); // 控制 muxer 在开始写之前预加载多少数据，0 表示立刻开始写
     // av_dict_set(&opts, "mpegts_copyts", "1", 0); // 使用输入的时间戳，不做调整
 
     // 写 header
+    // 写容器头；对 mpegts 来说会初始化节目表、流信息等必要结构。
     if ((ret = avformat_write_header(output_ctx, &opts)) < 0) {
         av_dict_free(&opts);
         err_msg = "Write header failed: " + std::to_string(ret);
@@ -675,12 +721,15 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
         // 取对应流的 last_dts
         int64_t& last_t = last_dts[in_index];
 
+        // 不同容器/流的 time_base 可能不同，写入输出流前必须把 pts/dts/duration 换算到输出流时间基。
         av_packet_rescale_ts(&pkt, in_stream->time_base, out_stream->time_base);
 
+        // 有些输入流缺 dts，muxer 又需要它；这里用 pts 兜底。
         if (pkt.dts == AV_NOPTS_VALUE && pkt.pts != AV_NOPTS_VALUE) {
             pkt.dts = pkt.pts;
         }
 
+        // 正常情况下 dts <= pts；遇到异常时间戳时做一次保守修正，避免 muxer 拒绝写入。
         if (pkt.dts != AV_NOPTS_VALUE && pkt.pts != AV_NOPTS_VALUE && pkt.dts > pkt.pts) {
             pkt.pts =
                 pkt.dts = pkt.pts + pkt.dts + last_t + 1
@@ -694,6 +743,7 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
             last_t != AV_NOPTS_VALUE
         ) {
             int64_t max = last_t + !(output_ctx->oformat->flags & AVFMT_TS_NONSTRICT);
+            // 同一条流的 dts 需要单调递增；如果输入容器时间戳回退，这里向前抬到合法值。
             if (pkt.dts < max) {
                 if (pkt.pts >= pkt.dts) {
                     pkt.pts = FFMAX(pkt.pts, max);
@@ -709,6 +759,8 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
         pkt.pos = -1;
 
         if (bsf && in_index == video_stream_index) {
+            // bsf 使用“送入 packet -> 取出 packet”的模型。
+            // 送进去后，packet 可能被 bsf 接管、改写或延迟输出，所以不要按普通路径重复写入。
             // pkt becomes owned by bsf
             // send_packet 后不应该再 unref 原 packet
             if (av_bsf_send_packet(bsf, &pkt) < 0) {
@@ -716,6 +768,7 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
                 continue;
             }
 
+            // 一个输入 packet 可能对应 0 个、1 个或多个输出 packet，因此要循环 receive。
             while (av_bsf_receive_packet(bsf, &pkt) == 0) {
                 if (av_interleaved_write_frame(output_ctx, &pkt) < 0) {
                     av_packet_unref(&pkt);
@@ -735,6 +788,8 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
 
     // 写 trailer
     if (bsf) {
+        // drain：通知 bsf “输入已经结束”，把过滤器内部缓存的尾部 packet 全部吐出来。
+        // 有些过滤器会暂存数据等待上下文，不 drain 可能导致最后几个 packet 没被写进 ts。
         av_bsf_send_packet(bsf, nullptr);
         while (av_bsf_receive_packet(bsf, &pkt) == 0) {
             pkt.stream_index = stream_map[video_stream_index];
@@ -785,6 +840,9 @@ cleanup:
 }
 
 bool Hls::setupBitstreamFilter(AVCodecID codec_id, AVStream* stream, AVBSFContext*& bsf) {
+    // 选择是否需要 bsf。
+    // MP4/MOV 中的 H.264/HEVC 通常是 length-prefixed 格式，MPEG-TS 中通常需要 Annex B 起始码格式。
+    // h264_mp4toannexb/hevc_mp4toannexb 就是做这类“码流格式转换”，不是转码。
     // 初始化 h264 bitstream filter
     const AVBitStreamFilter* filter = nullptr;
 
@@ -796,10 +854,12 @@ bool Hls::setupBitstreamFilter(AVCodecID codec_id, AVStream* stream, AVBSFContex
             filter = av_bsf_get_by_name("hevc_mp4toannexb");
             break;
         case AV_CODEC_ID_MPEG2VIDEO:
+            // MPEG-2 Video 天然适合 TS，通常不需要额外 bsf。
             // MPEG2 在 TS 中通常不需要转换
             filter = nullptr;
             break;
         default:
+            // 其他视频编码不在这里提前判死，让 FFmpeg 的 mpegts muxer 自己决定能否写入。
             return false;
     }
 
@@ -807,6 +867,7 @@ bool Hls::setupBitstreamFilter(AVCodecID codec_id, AVStream* stream, AVBSFContex
         return false;
     }
 
+    // 创建并初始化 bsf：把输入流 codecpar 和 time_base 告诉过滤器。
     int ret = av_bsf_alloc(filter, &bsf);
     if (ret < 0) {
         throw std::runtime_error("Failed to allocate bitstream filter: " + ffError(ret));
@@ -830,6 +891,7 @@ bool Hls::setupBitstreamFilter(AVCodecID codec_id, AVStream* stream, AVBSFContex
 }
 
 std::string Hls::normalizeSubtitleText(AVSubtitleRect* rect) {
+    // text 通常是纯文本字幕；ass 带样式/定位信息，需要进一步剥离成 WebVTT 能显示的文本。
     if (rect->text) {
         return rect->text;
     }
@@ -841,6 +903,8 @@ std::string Hls::normalizeSubtitleText(AVSubtitleRect* rect) {
 
 std::string Hls::parseAss(const std::string& ass) {
     std::string result;
+    // FFmpeg 解出的 ASS 可能是完整 Dialogue 行，也可能是去掉部分字段后的 event 文本。
+    // ASS 文本字段前面有若干逗号分隔的属性，这里先定位真正的对白文本起点。
     size_t text_start = 0;
     int skip_commas = ass.rfind("Dialogue:", 0) == 0 ? 9 : 8;
     int seen_commas = 0;
@@ -864,6 +928,7 @@ std::string Hls::parseAss(const std::string& ass) {
             }
             continue;
         }
+        // ASS 中 {...} 是样式覆盖标签，例如颜色、字体、位置；WebVTT 这里先只保留可读文本。
         if (c == '{') {
             is_brace = true;
             continue;
@@ -875,6 +940,7 @@ std::string Hls::parseAss(const std::string& ass) {
         if (is_brace) {
             continue;
         }
+        // ASS 的 \N/\n 表示换行，\h 表示硬空格；转成普通 WebVTT 文本。
         if (c == '\\' && i + 1 < ass.size()) {
             char next = ass[i + 1];
             if (next == 'N' || next == 'n') {
@@ -895,6 +961,7 @@ std::string Hls::parseAss(const std::string& ass) {
 }
 
 std::string Hls::createVTT(const SubtitleItem& item) {
+    // WebVTT 的基本单元叫 cue，格式是“开始时间 --> 结束时间 + 文本”。
     double start_time = std::max(0.0, item.start_time);
     double end_time = std::max(0.0, item.end_time);
 
@@ -931,18 +998,22 @@ std::string Hls::format_time(double t) {
 AVFormatContext* Hls::acquireCtx() {
     std::unique_lock<std::mutex> lock(ctx_pool_mutex);
 
+    // 条件变量用于“没有可用 context 且池已满”时睡眠等待。
+    // wait 带谓词可以抵抗虚假唤醒：醒来后条件不满足会继续睡。
     pool_cv.wait(lock, [this] { return shutting_down || !ctx_pool.empty() || current_pool_size < pool_size; });
 
     if (shutting_down) {
         return nullptr;
     }
 
+    // 优先复用空闲 context，避免每个 ts 请求都重新打开文件和探测流信息。
     if (!ctx_pool.empty()) {
         AVFormatContext* ctx = ctx_pool.back();
         ctx_pool.pop_back();
         return ctx;
     }
 
+    // 池没满时才创建新 context；加计数后解锁，避免打开文件这种慢操作长时间占住互斥锁。
     current_pool_size++;
 
     lock.unlock();
@@ -978,6 +1049,7 @@ void Hls::releaseCtx(AVFormatContext* ctx) {
     if (!ctx) {
         return;
     }
+    // 归还前 flush，清理 seek/read 后的内部缓存状态，下一次借出时更像一个干净的输入上下文。
     avformat_flush(ctx);
     {
         std::lock_guard<std::mutex> lock(ctx_pool_mutex);

@@ -112,6 +112,7 @@ private:
      */
     std::vector<uint8_t> generateSegment(int index);
 
+    // 根据视频编码选择是否需要 bsf；bsf 只改写压缩码流格式，不做转码。
     bool setupBitstreamFilter(AVCodecID codec_id, AVStream* stream, AVBSFContext*& bsf);
 
     std::string normalizeSubtitleText(AVSubtitleRect* rect);
