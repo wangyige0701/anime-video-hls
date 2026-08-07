@@ -93,11 +93,13 @@ Hls::Hls(
     int segment_duration,
     std::string media_m3u8_name,
     std::string subtitle_m3u8_name,
-    LogCallback log_callback
-) : input_path(input_path), media_m3u8_name(media_m3u8_name), subtitle_m3u8_name(subtitle_m3u8_name), log_callback(log_callback) {
+    LogCallback log_callback,
+    int context_pool_size
+) : input_path(input_path), media_m3u8_name(media_m3u8_name), subtitle_m3u8_name(subtitle_m3u8_name), log_callback(log_callback), pool_size(std::max(1, context_pool_size)) {
     AVFormatContext* input_ctx = nullptr;
 
     log("debug", "Opening input: " + input_path);
+    log("debug", "Input context pool size=" + std::to_string(pool_size));
     // 打开输入容器。这里的容器可以是 mp4/mkv/flv 等，FFmpeg 会根据文件探测 demuxer。
     if (avformat_open_input(&input_ctx, input_path.c_str(), nullptr, nullptr) < 0) {
         throw std::runtime_error("Failed to open input file");

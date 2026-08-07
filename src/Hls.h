@@ -65,7 +65,8 @@ public:
         int segment_duration = 4,
         std::string media_m3u8_name = "media",
         std::string subtitle_m3u8_name = "subtitle",
-        LogCallback log_callback = nullptr
+        LogCallback log_callback = nullptr,
+        int context_pool_size = 1
     );
     ~Hls();
 
@@ -116,6 +117,8 @@ private:
     std::vector<AVFormatContext*> ctx_pool;
     std::mutex ctx_pool_mutex;
     std::condition_variable pool_cv;
+    // 同一 Hls 实例最多同时打开的输入 AVFormatContext 数量。
+    // 由 Node 的 options.contextPoolSize 传入；未配置时保持单 context 的原有行为。
     int pool_size = 1;
     int current_pool_size = 0;
     bool shutting_down = false;

@@ -3,6 +3,9 @@
 #include <hls_napi.h>
 #include <hls_ts_worker.h>
 
+#include <cmath>
+#include <limits>
+
 namespace {
 
 // 原生线程投递到 JS 线程的数据包。
@@ -52,6 +55,7 @@ HlsNapi::HlsNapi(const Napi::CallbackInfo& info) : Napi::ObjectWrap<HlsNapi>(inf
     std::string media_m3u8_name = "media";
     std::string subtitle_m3u8_name = "subtitle";
     Hls::LogCallback log_callback = nullptr;
+    int64_t context_pool_size = 1;
 
     if (info.Length() >= 2) {
         Napi::Object options = info[1].As<Napi::Object>();
@@ -63,6 +67,22 @@ HlsNapi::HlsNapi(const Napi::CallbackInfo& info) : Napi::ObjectWrap<HlsNapi>(inf
                 return;
             }
             duration = segmentMinDuration.As<Napi::Number>().Int64Value();
+        }
+
+        if (options.Has("contextPoolSize")) {
+            Napi::Value contextPoolSize = options.Get("contextPoolSize");
+            if (!contextPoolSize.IsNumber()) {
+                Napi::TypeError::New(env, "Expected a number for options.contextPoolSize").ThrowAsJavaScriptException();
+                return;
+            }
+
+            // 池大小会用于限制并发打开的 AVFormatContext 数量，因此要求是可安全转换为 C++ int 的正整数。
+            double value = contextPoolSize.As<Napi::Number>().DoubleValue();
+            if (!std::isfinite(value) || std::floor(value) != value || value < 1 || value > std::numeric_limits<int>::max()) {
+                Napi::TypeError::New(env, "options.contextPoolSize must be a positive integer").ThrowAsJavaScriptException();
+                return;
+            }
+            context_pool_size = static_cast<int64_t>(value);
         }
 
         if (options.Has("mediaM3u8Name") && options.Get("mediaM3u8Name").IsString()) {
@@ -123,7 +143,8 @@ HlsNapi::HlsNapi(const Napi::CallbackInfo& info) : Napi::ObjectWrap<HlsNapi>(inf
         static_cast<int>(duration),
         media_m3u8_name,
         subtitle_m3u8_name,
-        log_callback
+        log_callback,
+        static_cast<int>(context_pool_size)
     );
 }
 
