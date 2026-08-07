@@ -4,6 +4,7 @@
 
 #include <napi.h>
 #include <Hls.h>
+#include <hls_task_scheduler.h>
 
 class HlsNapi : public Napi::ObjectWrap<HlsNapi> {
 public:
@@ -13,8 +14,12 @@ public:
     ~HlsNapi();
 
 private:
-    std::unique_ptr<Hls> hls;
+    std::shared_ptr<Hls> hls;
+    std::shared_ptr<HlsTaskState> task_state;
     std::shared_ptr<Napi::ThreadSafeFunction> log_tsfn;
+
+    static Napi::Value configure(const Napi::CallbackInfo& info);
+    bool ensureHls(Napi::Env env) const;
 
     Napi::Value size(const Napi::CallbackInfo& info);
     Napi::Value master(const Napi::CallbackInfo& info);

@@ -27,6 +27,8 @@ Napi::Object HlsNapi::Init(Napi::Env env, Napi::Object exports) {
         InstanceMethod("subtitle", &HlsNapi::subtitle),
 
         InstanceMethod("destroy", &HlsNapi::destroy),
+
+        StaticMethod("configure", &HlsNapi::configure),
     });
 
     exports.Set("Hls", ctor);
@@ -138,7 +140,7 @@ HlsNapi::HlsNapi(const Napi::CallbackInfo& info) : Napi::ObjectWrap<HlsNapi>(inf
         return;
     }
 
-    hls = std::make_unique<Hls>(
+    hls = std::make_shared<Hls>(
         path,
         static_cast<int>(duration),
         media_m3u8_name,
@@ -146,6 +148,7 @@ HlsNapi::HlsNapi(const Napi::CallbackInfo& info) : Napi::ObjectWrap<HlsNapi>(inf
         log_callback,
         static_cast<int>(context_pool_size)
     );
+    task_state = std::make_shared<HlsTaskState>(static_cast<int>(context_pool_size));
 }
 
 HlsNapi::~HlsNapi() {
@@ -159,6 +162,9 @@ HlsNapi::~HlsNapi() {
 
 Napi::Value HlsNapi::master(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
+    if (!ensureHls(env)) {
+        return env.Null();
+    }
 
     std::vector<uint8_t> buffer = hls->master();
 
@@ -171,6 +177,9 @@ Napi::Value HlsNapi::master(const Napi::CallbackInfo& info) {
 
 Napi::Value HlsNapi::media_m3u8(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
+    if (!ensureHls(env)) {
+        return env.Null();
+    }
 
     std::vector<uint8_t> buffer = hls->media_m3u8();
 
@@ -183,6 +192,9 @@ Napi::Value HlsNapi::media_m3u8(const Napi::CallbackInfo& info) {
 
 Napi::Value HlsNapi::ts(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
+    if (!ensureHls(env)) {
+        return env.Null();
+    }
 
     if (info.Length() < 1 || !info[0].IsNumber()) {
         Napi::TypeError::New(env, "Expected a number for segment index").ThrowAsJavaScriptException();
@@ -193,14 +205,26 @@ Napi::Value HlsNapi::ts(const Napi::CallbackInfo& info) {
 
     auto deferred = Napi::Promise::Deferred::New(env);
 
-    auto worker = new TsWorker(env, hls.get(), index, deferred);
-    worker->Queue();
+    // Worker 持有 shared_ptr<Hls>，destroy() 释放 JS 实例所有权后，正在排队或运行的切片仍可安全结束。
+    auto worker = new TsWorker(
+        env,
+        hls,
+        index,
+        deferred,
+        [state = task_state](Napi::Env callback_env) {
+            TsTaskScheduler::instance().complete(state, callback_env);
+        }
+    );
+    TsTaskScheduler::instance().submit(worker, task_state);
 
     return deferred.Promise();
 }
 
 Napi::Value HlsNapi::subtitle_m3u8(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
+    if (!ensureHls(env)) {
+        return env.Null();
+    }
 
     if (info.Length() < 1 || !info[0].IsNumber()) {
         Napi::TypeError::New(env, "Expected a number for stream index").ThrowAsJavaScriptException();
@@ -220,6 +244,9 @@ Napi::Value HlsNapi::subtitle_m3u8(const Napi::CallbackInfo& info) {
 
 Napi::Value HlsNapi::subtitle(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
+    if (!ensureHls(env)) {
+        return env.Null();
+    }
 
     if (info.Length() < 2 || !info[0].IsNumber() || !info[1].IsNumber()) {
         Napi::TypeError::New(env, "Expected a number for stream index and a number for segment index").ThrowAsJavaScriptException();
@@ -240,17 +267,67 @@ Napi::Value HlsNapi::subtitle(const Napi::CallbackInfo& info) {
 
 Napi::Value HlsNapi::size(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
+    if (!ensureHls(env)) {
+        return env.Null();
+    }
     return Napi::Number::New(env, hls->size());
 }
 
 Napi::Value HlsNapi::destroy(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    Napi::Promise completion;
+    if (task_state) {
+        completion = task_state->waitForIdle(env);
+    } else {
+        auto deferred = Napi::Promise::Deferred::New(env);
+        deferred.Resolve(env.Undefined());
+        completion = deferred.Promise();
+    }
+
     hls.reset();
     if (log_tsfn) {
         // 手动 destroy 时同样释放 onLog 桥，避免 JS 回调资源悬挂。
         log_tsfn->Release();
         log_tsfn.reset();
     }
-    return info.Env().Undefined();
+    return completion;
+}
+
+Napi::Value HlsNapi::configure(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (info.Length() < 1 || !info[0].IsObject()) {
+        Napi::TypeError::New(env, "Expected an object for Hls.configure options").ThrowAsJavaScriptException();
+        return env.Null();
+    }
+
+    Napi::Object options = info[0].As<Napi::Object>();
+    if (!options.Has("globalSegmentConcurrency")) {
+        Napi::TypeError::New(env, "Expected options.globalSegmentConcurrency").ThrowAsJavaScriptException();
+        return env.Null();
+    }
+
+    Napi::Value globalSegmentConcurrency = options.Get("globalSegmentConcurrency");
+    if (!globalSegmentConcurrency.IsNumber()) {
+        Napi::TypeError::New(env, "Expected a number for options.globalSegmentConcurrency").ThrowAsJavaScriptException();
+        return env.Null();
+    }
+
+    double value = globalSegmentConcurrency.As<Napi::Number>().DoubleValue();
+    if (!std::isfinite(value) || std::floor(value) != value || value < 1 || value > std::numeric_limits<int>::max()) {
+        Napi::TypeError::New(env, "options.globalSegmentConcurrency must be a positive integer").ThrowAsJavaScriptException();
+        return env.Null();
+    }
+
+    TsTaskScheduler::instance().configure(static_cast<int>(value));
+    return env.Undefined();
+}
+
+bool HlsNapi::ensureHls(Napi::Env env) const {
+    if (hls) {
+        return true;
+    }
+    Napi::Error::New(env, "Hls instance has been destroyed").ThrowAsJavaScriptException();
+    return false;
 }
 
 Napi::Object Init(Napi::Env env, Napi::Object exports) {

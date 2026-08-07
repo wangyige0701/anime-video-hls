@@ -436,6 +436,9 @@ Hls::Hls(
         avcodec_free_context(&ctx);
     }
 
+    // 构造阶段直接打开的 context 也属于池的一部分，必须先计数。
+    // 否则后续 acquireCtx 会把它当作“池外 context”，使实际并发数比 pool_size 多 1。
+    current_pool_size = 1;
     releaseCtx(input_ctx);
     log(
         "info",
@@ -447,9 +450,12 @@ Hls::Hls(
 Hls::~Hls() {
     std::vector<AVFormatContext*> ctx_pool_copy;
     {
-        // 防止析构死锁
-        std::lock_guard<std::mutex> lock(ctx_pool_mutex);
+        std::unique_lock<std::mutex> lock(ctx_pool_mutex);
         shutting_down = true;
+
+        // 已开始生成的切片会在退出前归还 context。析构等待它们结束，避免关闭仍被 FFmpeg 使用的输入上下文。
+        pool_cv.notify_all();
+        active_ts_cv.wait(lock, [this] { return active_ts_count == 0; });
         ctx_pool_copy.swap(ctx_pool);
     }
     pool_cv.notify_all();
@@ -541,7 +547,28 @@ std::vector<uint8_t> Hls::media_m3u8() {
 }
 
 std::vector<uint8_t> Hls::ts(int index) {
-    return generateSegment(index);
+    {
+        std::lock_guard<std::mutex> lock(ctx_pool_mutex);
+        if (shutting_down) {
+            return {};
+        }
+        active_ts_count++;
+    }
+
+    auto complete = [this] {
+        std::lock_guard<std::mutex> lock(ctx_pool_mutex);
+        active_ts_count--;
+        active_ts_cv.notify_all();
+    };
+
+    try {
+        std::vector<uint8_t> result = generateSegment(index);
+        complete();
+        return result;
+    } catch (...) {
+        complete();
+        throw;
+    }
 }
 
 std::vector<uint8_t> Hls::subtitle_m3u8(int stream_index) {

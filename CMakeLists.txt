@@ -32,6 +32,7 @@ add_definitions(-DNAPI_VERSION=8)
 add_library(hls SHARED
     src/Hls.cpp
     src/hls_napi.cpp
+    src/hls_task_scheduler.cpp
 )
 
 # Node addon 后缀 & 前缀
