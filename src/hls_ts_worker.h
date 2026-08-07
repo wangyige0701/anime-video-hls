@@ -21,16 +21,32 @@ public:
     }
 
     void OnOK() override {
+        std::vector<uint8_t>* data_owner = nullptr;
         try {
-            auto buffer = Napi::Buffer<uint8_t>::Copy(
-                Env(),
-                data.data(),
-                data.size()
-            );
+            Napi::Buffer<uint8_t> buffer;
+            if (data.empty()) {
+                buffer = Napi::Buffer<uint8_t>::Copy(Env(), data.data(), data.size());
+            } else {
+                // 未命中 Node 缓存时，把 Worker 的 vector 所有权交给外部 Buffer，避免再复制整段 TS 数据。
+                // NewOrCopy 在运行时禁止外部 Buffer 的环境会自动复制，并立即调用相同的 finalizer 释放 data_owner。
+                data_owner = new std::vector<uint8_t>(std::move(data));
+                buffer = Napi::Buffer<uint8_t>::NewOrCopy(
+                    Env(),
+                    data_owner->data(),
+                    data_owner->size(),
+                    [](Napi::Env, uint8_t*, std::vector<uint8_t>* owner) {
+                        delete owner;
+                    },
+                    data_owner
+                );
+                data_owner = nullptr;
+            }
             deferred.Resolve(buffer);
         } catch (const Napi::Error& error) {
+            delete data_owner;
             deferred.Reject(error.Value());
         } catch (const std::exception& error) {
+            delete data_owner;
             deferred.Reject(Napi::Error::New(Env(), error.what()).Value());
         }
         // 先把 TS Buffer 交给 JS，再释放调度槽位；这样 destroy() 的 Promise 表示任务结果已完成交付。
