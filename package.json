@@ -4,6 +4,8 @@
 	"main": "index.js",
 	"scripts": {
 		"i": "pnpm install --ignore-workspace",
+		"build": "node cmake-build.js",
+		"build:q": "node cmake-build.js --quick",
 		"test": "echo \"Error: no test specified\" && exit 1"
 	},
 	"keywords": [],
