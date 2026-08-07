@@ -37,4 +37,5 @@ if (!quick) {
 	run("cmake", ["--build", "build", "--config", config]);
 }
 
-run("cmake", ["--build", "build", "--target", "package", "--config", config]);
+// CMakeLists.txt 定义的原生模块目标是 hls；不存在名为 package 的 CMake target。
+run("cmake", ["--build", "build", "--target", "hls", "--config", config]);
