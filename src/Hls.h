@@ -16,6 +16,7 @@ extern "C" {
 #include <mutex>
 #include <condition_variable>
 #include <sstream>
+#include <iomanip>
 #include <deque>
 #include <iostream>
 #include <cmath>
@@ -55,7 +56,17 @@ struct SubtitleTrack {
 
 class Hls {
 public:
-    Hls(const std::string& input_path, int segment_duration = 4, std::string media_m3u8_name = "media", std::string subtitle_m3u8_name = "subtitle");
+    // 原生层日志回调：level 为 debug/info/warn/error，message 为具体文本。
+    // 由 N-API 层决定如何把它转发给 Node，不让 Hls 直接依赖 JS 类型。
+    using LogCallback = std::function<void(const std::string& level, const std::string& message)>;
+
+    Hls(
+        const std::string& input_path,
+        int segment_duration = 4,
+        std::string media_m3u8_name = "media",
+        std::string subtitle_m3u8_name = "subtitle",
+        LogCallback log_callback = nullptr
+    );
     ~Hls();
 
     // 禁止拷贝
@@ -88,6 +99,8 @@ private:
     std::string media_m3u8_name = "media";
     std::string subtitle_m3u8_name = "subtitle";
     std::string input_path;
+    // 可选日志回调；为空时 Hls 保持静默，不写控制台。
+    LogCallback log_callback = nullptr;
 
     int video_stream_index = -1;
     AVRational video_time_base{};
@@ -119,6 +132,7 @@ private:
     std::string parseAss(const std::string& ass);
     std::string createVTT(const SubtitleItem& item);
     std::string format_time(double t);
+    void log(const std::string& level, const std::string& message) const;
 
     AVFormatContext* acquireCtx();
     void releaseCtx(AVFormatContext* ctx);

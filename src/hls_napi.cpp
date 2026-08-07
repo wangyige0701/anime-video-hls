@@ -3,6 +3,17 @@
 #include <hls_napi.h>
 #include <hls_ts_worker.h>
 
+namespace {
+
+// 原生线程投递到 JS 线程的数据包。
+// ThreadSafeFunction 的回调是异步执行的，所以 level/message 需要复制出来，不能引用临时字符串。
+struct LogMessage {
+    std::string level;
+    std::string message;
+};
+
+}
+
 Napi::Object HlsNapi::Init(Napi::Env env, Napi::Object exports) {
     Napi::Function ctor = DefineClass(env, "Hls", {
         InstanceMethod("size", &HlsNapi::size),
@@ -40,6 +51,7 @@ HlsNapi::HlsNapi(const Napi::CallbackInfo& info) : Napi::ObjectWrap<HlsNapi>(inf
     int64_t duration = 2;
     std::string media_m3u8_name = "media";
     std::string subtitle_m3u8_name = "subtitle";
+    Hls::LogCallback log_callback = nullptr;
 
     if (info.Length() >= 2) {
         Napi::Object options = info[1].As<Napi::Object>();
@@ -60,6 +72,45 @@ HlsNapi::HlsNapi(const Napi::CallbackInfo& info) : Napi::ObjectWrap<HlsNapi>(inf
         if (options.Has("subtitleM3u8Name") && options.Get("subtitleM3u8Name").IsString()) {
             subtitle_m3u8_name = options.Get("subtitleM3u8Name").As<Napi::String>().Utf8Value();
         }
+
+        if (options.Has("onLog")) {
+            Napi::Value onLog = options.Get("onLog");
+            if (!onLog.IsFunction()) {
+                Napi::TypeError::New(env, "Expected a function for options.onLog").ThrowAsJavaScriptException();
+                return;
+            }
+
+            // ThreadSafeFunction 是 Node-API 提供的跨线程 JS 回调桥。
+            // ts(index) 会在 AsyncWorker 后台线程执行，不能直接调用普通 Napi::Function。
+            log_tsfn = std::make_shared<Napi::ThreadSafeFunction>(
+                Napi::ThreadSafeFunction::New(env, onLog.As<Napi::Function>(), "HlsLog", 0, 1)
+            );
+
+            // Hls 只保存普通 C++ 回调；这里用 weak_ptr 避免 destroy/析构后后台日志还强行持有 JS 回调。
+            std::weak_ptr<Napi::ThreadSafeFunction> weak_log_tsfn = log_tsfn;
+            log_callback = [weak_log_tsfn](const std::string& level, const std::string& message) {
+                auto tsfn = weak_log_tsfn.lock();
+                if (!tsfn) {
+                    return;
+                }
+
+                // NonBlockingCall 只是把任务投递给 JS 线程；因此数据需要堆分配，并在 JS 回调执行后释放。
+                auto* data = new LogMessage{level, message};
+                napi_status status = tsfn->NonBlockingCall(data, [](Napi::Env env, Napi::Function jsCallback, LogMessage* data) {
+                    // Node 端收到的参数为 onLog(level, message)。
+                    jsCallback.Call({
+                        Napi::String::New(env, data->level),
+                        Napi::String::New(env, data->message),
+                    });
+                    delete data;
+                });
+
+                // 如果投递失败，JS 回调不会执行，需要在当前线程释放 data，避免内存泄漏。
+                if (status != napi_ok) {
+                    delete data;
+                }
+            };
+        }
     }
 
     if (duration < 1) {
@@ -67,11 +118,22 @@ HlsNapi::HlsNapi(const Napi::CallbackInfo& info) : Napi::ObjectWrap<HlsNapi>(inf
         return;
     }
 
-    hls = std::make_unique<Hls>(path, static_cast<int>(duration), media_m3u8_name, subtitle_m3u8_name);
+    hls = std::make_unique<Hls>(
+        path,
+        static_cast<int>(duration),
+        media_m3u8_name,
+        subtitle_m3u8_name,
+        log_callback
+    );
 }
 
 HlsNapi::~HlsNapi() {
     hls.reset();
+    if (log_tsfn) {
+        // Release 告诉 Node 这个线程安全回调不再被原生侧持有，允许事件循环后续清理资源。
+        log_tsfn->Release();
+        log_tsfn.reset();
+    }
 }
 
 Napi::Value HlsNapi::master(const Napi::CallbackInfo& info) {
@@ -162,6 +224,11 @@ Napi::Value HlsNapi::size(const Napi::CallbackInfo& info) {
 
 Napi::Value HlsNapi::destroy(const Napi::CallbackInfo& info) {
     hls.reset();
+    if (log_tsfn) {
+        // 手动 destroy 时同样释放 onLog 桥，避免 JS 回调资源悬挂。
+        log_tsfn->Release();
+        log_tsfn.reset();
+    }
     return info.Env().Undefined();
 }
 

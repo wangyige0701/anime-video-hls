@@ -14,6 +14,7 @@ public:
 
 private:
     std::unique_ptr<Hls> hls;
+    std::shared_ptr<Napi::ThreadSafeFunction> log_tsfn;
 
     Napi::Value size(const Napi::CallbackInfo& info);
     Napi::Value master(const Napi::CallbackInfo& info);

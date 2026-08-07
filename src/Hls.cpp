@@ -67,21 +67,43 @@ double subtitleTimeBase(AVStream* st, int64_t pts) {
     return pts * av_q2d(st->time_base);
 }
 
+std::string formatDuration(double duration) {
+    // HLS 的 EXTINF 时长通常保留小数；这里统一保留 3 位，生成类似 2.000 的文本。
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(3) << duration;
+    return oss.str();
+}
+
+std::string codecName(AVCodecID codec_id) {
+    // 把 FFmpeg 的 codec id 转成可读名称，便于 Node 端日志展示，例如 h264、aac、ass。
+    const char* name = avcodec_get_name(codec_id);
+    return name ? std::string(name) : "unknown";
+}
+
+std::string mediaTypeName(AVMediaType type) {
+    // 把 AVMEDIA_TYPE_* 转成 video/audio/subtitle 等字符串，日志里比数字直观。
+    const char* name = av_get_media_type_string(type);
+    return name ? std::string(name) : "unknown";
+}
+
 }
 
 Hls::Hls(
     const std::string& input_path,
     int segment_duration,
     std::string media_m3u8_name,
-    std::string subtitle_m3u8_name
-) : input_path(input_path), media_m3u8_name(media_m3u8_name), subtitle_m3u8_name(subtitle_m3u8_name) {
+    std::string subtitle_m3u8_name,
+    LogCallback log_callback
+) : input_path(input_path), media_m3u8_name(media_m3u8_name), subtitle_m3u8_name(subtitle_m3u8_name), log_callback(log_callback) {
     AVFormatContext* input_ctx = nullptr;
 
+    log("debug", "Opening input: " + input_path);
     // 打开输入容器。这里的容器可以是 mp4/mkv/flv 等，FFmpeg 会根据文件探测 demuxer。
     if (avformat_open_input(&input_ctx, input_path.c_str(), nullptr, nullptr) < 0) {
         throw std::runtime_error("Failed to open input file");
     }
 
+    log("debug", "Reading stream info");
     // 读取流信息，例如视频/音频/字幕轨、时长、time_base、codecpar 等。
     if (avformat_find_stream_info(input_ctx, nullptr) < 0) {
         avformat_close_input(&input_ctx);
@@ -96,6 +118,7 @@ Hls::Hls(
         avformat_close_input(&input_ctx);
         throw std::runtime_error("Failed to find video stream");
     }
+    log("info", "Selected video stream index=" + std::to_string(video_stream_index));
 
     AVStream* video_stream = input_ctx->streams[video_stream_index];
 
@@ -134,6 +157,13 @@ Hls::Hls(
             track.language = lang;
             track.name = name;
             subtitle_tracks[i] = track;
+            log(
+                "debug",
+                "Found subtitle stream index=" + std::to_string(i) +
+                    ", codec=" + codecName(st->codecpar->codec_id) +
+                    ", language=" + lang +
+                    ", name=" + name
+            );
         }
     }
 
@@ -144,20 +174,29 @@ Hls::Hls(
         AVStream* st = input_ctx->streams[idx];
         const AVCodec* dec = avcodec_find_decoder(st->codecpar->codec_id);
         if (!dec) {
+            log(
+                "warn",
+                "Skipping subtitle stream index=" + std::to_string(idx) +
+                    ": decoder not found for codec=" + codecName(st->codecpar->codec_id)
+            );
             continue;
         }
         AVCodecContext* ctx = avcodec_alloc_context3(dec);
         if (!ctx) {
+            log("warn", "Skipping subtitle stream index=" + std::to_string(idx) + ": decoder context allocation failed");
             continue;
         }
         if (avcodec_parameters_to_context(ctx, st->codecpar) < 0) {
+            log("warn", "Skipping subtitle stream index=" + std::to_string(idx) + ": failed to copy decoder parameters");
             avcodec_free_context(&ctx);
             continue;
         }
         if (avcodec_open2(ctx, dec, NULL) < 0) {
+            log("warn", "Skipping subtitle stream index=" + std::to_string(idx) + ": failed to open decoder");
             avcodec_free_context(&ctx);
             continue;
         }
+        log("debug", "Opened subtitle decoder for stream index=" + std::to_string(idx));
         subtitle_decoders[idx] = ctx;
     }
 
@@ -396,6 +435,11 @@ Hls::Hls(
     }
 
     releaseCtx(input_ctx);
+    log(
+        "info",
+        "HLS prepared: segments=" + std::to_string(segments.size()) +
+            ", subtitleTracks=" + std::to_string(subtitle_tracks.size())
+    );
 }
 
 Hls::~Hls() {
@@ -482,9 +526,7 @@ std::vector<uint8_t> Hls::media_m3u8() {
     oss << "#EXT-X-PLAYLIST-TYPE:VOD\n"; // 点播类型，支持拖拽
 
     for (auto& seg : segments) {
-        char buf[32];
-        snprintf(buf, sizeof(buf), "%.3f", seg.duration);
-        oss << "#EXTINF:" << buf << ",\n";
+        oss << "#EXTINF:" << formatDuration(seg.duration) << ",\n";
         oss << std::to_string(seg.index) + ".ts\n";
     }
 
@@ -525,9 +567,7 @@ std::vector<uint8_t> Hls::subtitle_m3u8(int stream_index) {
     oss << "#EXT-X-PLAYLIST-TYPE:VOD\n"; // 点播类型，支持拖拽
 
     for (auto& seg : track.segments) {
-        char buf[32];
-        snprintf(buf, sizeof(buf), "%.3f", seg.duration);
-        oss << "#EXTINF:" << buf << ",\n";
+        oss << "#EXTINF:" << formatDuration(seg.duration) << ",\n";
         oss << std::to_string(seg.index) + ".vtt\n";
     }
 
@@ -565,7 +605,7 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
     // AVFormatContext 内部有读指针和缓存状态，不能让多个线程同时 seek/read 同一个实例。
     AVFormatContext* input_ctx = acquireCtx();
     if (!input_ctx) {
-        av_log(nullptr, AV_LOG_ERROR, "Failed to acquire input context\n");
+        log("error", "Failed to acquire input context");
         return segment_data;
     }
 
@@ -582,6 +622,15 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
     HlsSegment& seg = segments[index];
     int64_t start_pts = seg.start_pts;
     int64_t end_pts = seg.end_pts;
+    log("info", "Generating TS segment " + std::to_string(index));
+    log(
+        "debug",
+        "Segment " + std::to_string(index) +
+            " range: startPts=" + std::to_string(start_pts) +
+            ", endPts=" + std::to_string(end_pts) +
+            ", startTime=" + formatDuration(seg.start_time) +
+            ", duration=" + formatDuration(seg.duration)
+    );
 
     int stream_index = 0;
     // stream_map 记录输入流 index 到输出流 index 的映射；值为 -1 表示该输入流不写入 ts。
@@ -606,6 +655,7 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
         goto cleanup;
     }
     avformat_flush(input_ctx);
+    log("debug", "Seek completed for TS segment " + std::to_string(index));
 
     // 创建输出 ts 容器
     // 创建 MPEG-TS 输出容器；这里没有输出文件名，因为后面会接内存 IO。
@@ -621,6 +671,26 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
 
         // 这里只 remux 主视频流和 TS 支持的音频流；字幕走 WebVTT，不进入 ts。
         if (!shouldMuxToTs(codecpar, i == (unsigned int) video_stream_index)) {
+            if (codecpar && codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
+                log(
+                    "warn",
+                    "Skipping unsupported audio stream index=" + std::to_string(i) +
+                        ", codec=" + codecName(codecpar->codec_id)
+                );
+            } else if (codecpar && codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+                log(
+                    "debug",
+                    "Skipping non-primary video stream index=" + std::to_string(i) +
+                        ", codec=" + codecName(codecpar->codec_id)
+                );
+            } else if (codecpar) {
+                log(
+                    "debug",
+                    "Skipping non-TS stream index=" + std::to_string(i) +
+                        ", type=" + mediaTypeName(codecpar->codec_type) +
+                        ", codec=" + codecName(codecpar->codec_id)
+                );
+            }
             continue;
         }
 
@@ -640,6 +710,13 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
         // 创建输出流时，设置时间基与输入流相同
         copyStreamProperties(out_stream, in_stream);
         stream_map[i] = stream_index++;
+        log(
+            "debug",
+            "Muxing stream input=" + std::to_string(i) +
+                " -> output=" + std::to_string(stream_map[i]) +
+                ", type=" + mediaTypeName(codecpar->codec_type) +
+                ", codec=" + codecName(codecpar->codec_id)
+        );
     }
 
     // 内存 IO
@@ -670,11 +747,18 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
         goto cleanup;
     }
     av_dict_free(&opts);
+    log("debug", "MPEG-TS header written for segment " + std::to_string(index));
 
     try {
-        setupBitstreamFilter(
+        bool has_bsf = setupBitstreamFilter(
             input_ctx->streams[video_stream_index]->codecpar->codec_id,
             input_ctx->streams[video_stream_index], bsf
+        );
+        log(
+            "debug",
+            has_bsf
+                ? "Enabled bitstream filter for video codec=" + codecName(input_ctx->streams[video_stream_index]->codecpar->codec_id)
+                : "No bitstream filter needed for video codec=" + codecName(input_ctx->streams[video_stream_index]->codecpar->codec_id)
         );
     } catch (const std::exception& e) {
         ret = -1;
@@ -790,6 +874,7 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
     if (bsf) {
         // drain：通知 bsf “输入已经结束”，把过滤器内部缓存的尾部 packet 全部吐出来。
         // 有些过滤器会暂存数据等待上下文，不 drain 可能导致最后几个 packet 没被写进 ts。
+        log("debug", "Draining bitstream filter for segment " + std::to_string(index));
         av_bsf_send_packet(bsf, nullptr);
         while (av_bsf_receive_packet(bsf, &pkt) == 0) {
             pkt.stream_index = stream_map[video_stream_index];
@@ -811,12 +896,17 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
         pb = nullptr;
         if (size > 0 && buffer) {
             segment_data.assign(buffer, buffer + size);
+            log(
+                "info",
+                "Generated TS segment " + std::to_string(index) +
+                    ", bytes=" + std::to_string(segment_data.size())
+            );
         }
     }
 
 cleanup:
     if (ret < 0 && !err_msg.empty()) {
-        av_log(nullptr, AV_LOG_ERROR, "Error %s: %s\n", err_msg.c_str(), av_err2str(ret));
+        log("error", err_msg + ": " + ffError(ret));
     }
     if (bsf) {
         av_bsf_free(&bsf);
@@ -985,14 +1075,45 @@ std::string Hls::createVTT(const SubtitleItem& item) {
 }
 
 std::string Hls::format_time(double t) {
+    // WebVTT 时间格式是 HH:MM:SS.mmm，这里先把秒数拆成时、分、秒、毫秒。
     int h = t / 3600;
     int m = (int(t) % 3600) / 60;
     int s = int(t) % 60;
+    // 毫秒使用 round 四舍五入，避免 1.9996 被截断成 1.999 这种轻微误差。
     int ms = int(std::round((t - int(t)) * 1000));
 
-    char buf[64];
-    sprintf(buf, "%02d:%02d:%02d.%03d", h, m, s, ms);
-    return std::string(buf);
+    // round 后可能出现 1000ms，例如 1.9996 秒会变成 1 秒 + 1000ms。
+    // WebVTT 不接受 00:00:01.1000，所以要把 1000ms 进位成下一秒。
+    if (ms >= 1000) {
+        ms -= 1000;
+        s += 1;
+        // 秒、分同理做进位，保证最终格式始终是合法的 HH:MM:SS.mmm。
+        if (s >= 60) {
+            s = 0;
+            m += 1;
+            if (m >= 60) {
+                m = 0;
+                h += 1;
+            }
+        }
+    }
+
+    // setfill/setw 用于补零，确保 1 秒输出为 00:00:01.000。
+    std::ostringstream oss;
+    oss << std::setfill('0')
+        << std::setw(2) << h << ":"
+        << std::setw(2) << m << ":"
+        << std::setw(2) << s << "."
+        << std::setw(3) << ms;
+    return oss.str();
+}
+
+void Hls::log(const std::string& level, const std::string& message) const {
+    // Hls 自身不直接写 stdout/stderr；如果 Node 侧传了 onLog，就把日志交给回调。
+    // level 当前约定为 debug/info/warn/error，message 是可读文本。
+    if (log_callback) {
+        log_callback(level, message);
+    }
 }
 
 AVFormatContext* Hls::acquireCtx() {
@@ -1010,6 +1131,7 @@ AVFormatContext* Hls::acquireCtx() {
     if (!ctx_pool.empty()) {
         AVFormatContext* ctx = ctx_pool.back();
         ctx_pool.pop_back();
+        log("debug", "Reusing input context from pool");
         return ctx;
     }
 
@@ -1017,6 +1139,7 @@ AVFormatContext* Hls::acquireCtx() {
     current_pool_size++;
 
     lock.unlock();
+    log("debug", "Opening new input context for pool");
 
     int ret;
     AVFormatContext* ctx = nullptr;
@@ -1027,7 +1150,7 @@ AVFormatContext* Hls::acquireCtx() {
             current_pool_size--;
         }
         pool_cv.notify_one(); // 让其它线程重新判断条件
-        av_log(nullptr, AV_LOG_ERROR, "Failed to open input: %s\n", av_err2str(ret));
+        log("error", "Failed to open input: " + ffError(ret));
         return nullptr;
     }
 
@@ -1038,10 +1161,11 @@ AVFormatContext* Hls::acquireCtx() {
             avformat_close_input(&ctx);
         }
         pool_cv.notify_one();
-        av_log(nullptr, AV_LOG_ERROR, "Failed to find stream info: %s\n", av_err2str(ret));
+        log("error", "Failed to find stream info: " + ffError(ret));
         return nullptr;
     }
 
+    log("debug", "New input context opened");
     return ctx;
 }
 
@@ -1058,6 +1182,7 @@ void Hls::releaseCtx(AVFormatContext* ctx) {
             current_pool_size--;
         } else {
             ctx_pool.push_back(ctx);
+            log("debug", "Returned input context to pool");
         }
     }
     pool_cv.notify_one();
