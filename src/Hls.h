@@ -24,13 +24,14 @@ extern "C" {
 #include <unordered_map>
 
 struct HlsSegment {
-    int index;
+    int index = 0;
 
-    int64_t start_pts;
-    int64_t end_pts;
+    // All segment boundaries use the video stream time_base.
+    int64_t start_pts = AV_NOPTS_VALUE;
+    int64_t end_pts = AV_NOPTS_VALUE;
 
-    double start_time;
-    double duration;
+    // Used only for m3u8/subtitle output, not as the media timeline source.
+    double duration = 0.0;
 };
 
 struct SubtitleItem {

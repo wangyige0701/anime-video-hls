@@ -207,7 +207,8 @@ Hls::Hls(
     // deque 删元素复杂度低
     std::unordered_map<int, std::deque<SubtitleItem>> subtitle_items;
     std::unordered_map<std::string, int> repeat_check;
-    double last_segment_time = 0;
+    int64_t last_segment_pts = AV_NOPTS_VALUE;
+    int64_t last_video_pts = AV_NOPTS_VALUE;
 
     // demux + remux 循环：从输入容器读 packet，再写入输出容器。
     // 这里不解码帧，也不重新编码；只是换容器和必要的码流格式。
@@ -287,66 +288,63 @@ Hls::Hls(
             continue;
         }
 
-        int64_t pts = pkt.pts;
-        if (pts == AV_NOPTS_VALUE) {
-            pts = pkt.dts;
-        }
-        if (pts == AV_NOPTS_VALUE) {
+        if (pkt.pts == AV_NOPTS_VALUE) {
             av_packet_unref(&pkt);
             continue;
         }
 
-        // 视频包的 pts 同样要乘以视频流 time_base，才能得到真实秒数。
-        double time_sec = pts * av_q2d(video_time_base);
+        last_video_pts = pkt.pts;
 
-        // 只在关键帧切片
-        // HLS 分片最好从关键帧开始，否则播放器解码一个新 ts 时可能缺少参考帧而花屏或黑屏。
+        // Only keyframes define segment boundaries.
         if (!(pkt.flags & AV_PKT_FLAG_KEY)) {
             av_packet_unref(&pkt);
             continue;
         }
 
-        // 第一段直接创建
         if (segments.empty()) {
             HlsSegment seg;
             seg.index = 0;
-            seg.start_pts = pts;
-            seg.start_time = time_sec;
+            seg.start_pts = pkt.pts;
 
             segments.push_back(seg);
-            last_segment_time = time_sec;
+            last_segment_pts = pkt.pts;
 
             av_packet_unref(&pkt);
             continue;
         }
 
-        if (time_sec - last_segment_time >= segment_duration) {
+        const double elapsed =
+            (pkt.pts - last_segment_pts) *
+            av_q2d(video_time_base);
+
+        if (elapsed >= segment_duration) {
             HlsSegment seg;
-            seg.index = segments.size();
-            seg.start_pts = pts;
-            seg.start_time = time_sec;
+            seg.index = static_cast<int>(segments.size());
+            seg.start_pts = pkt.pts;
 
             segments.push_back(seg);
-
-            last_segment_time = time_sec;
+            last_segment_pts = pkt.pts;
         }
 
         av_packet_unref(&pkt);
     }
 
-    // 前面只记录了每段的起点；这里用“下一段起点”反推当前段终点和时长。
-    double tb = av_q2d(video_time_base);
+    const double tb = av_q2d(video_time_base);
 
-    for (size_t i = 0; i < segments.size(); i++) {
+    for (size_t i = 0; i < segments.size(); ++i) {
         if (i + 1 < segments.size()) {
-            // 直接使用下一个分片的 start_pts 作为 end_pts
-            // 分片边界使用 pts 计算，比纯 double 秒数更贴近原始媒体时间轴。
             segments[i].end_pts = segments[i + 1].start_pts;
-            segments[i].duration = std::max(0.1, (segments[i].end_pts - segments[i].start_pts) * tb);
+        } else if (last_video_pts != AV_NOPTS_VALUE) {
+            // Include the final video packet in the last segment.
+            segments[i].end_pts = last_video_pts + 1;
         } else {
-            segments[i].duration = std::max(0.1, duration - segments[i].start_time);
-            segments[i].end_pts = segments[i].start_pts + static_cast<int64_t>(segments[i].duration / tb);
+            segments[i].end_pts = segments[i].start_pts + 1;
         }
+
+        segments[i].duration = std::max(
+            0.001,
+            (segments[i].end_pts - segments[i].start_pts) * tb
+        );
     }
 
     // 字幕整理
@@ -360,14 +358,15 @@ Hls::Hls(
         SubtitleTrack& track = subtitle_tracks[stream_index];
         while (segment_index < segments.size()) {
             HlsSegment seg = segments[segment_index];
-            double seg_start_time = seg.start_time;
-            double seg_end_time = seg.start_time + seg.duration;
+            const double video_tb = av_q2d(video_time_base);
+            double seg_start_time = seg.start_pts * video_tb;
+            double seg_end_time = seg.end_pts * video_tb;
 
             segment_index++;
 
             // 分片数据写入
             SubtitleSegment subtitle_segment;
-            subtitle_segment.start_time = seg.start_time;
+            subtitle_segment.start_time = seg_start_time;
             subtitle_segment.duration = seg.duration;
             subtitle_segment.index = seg.index;
 
@@ -657,7 +656,6 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
         "Segment " + std::to_string(index) +
             " range: startPts=" + std::to_string(start_pts) +
             ", endPts=" + std::to_string(end_pts) +
-            ", startTime=" + formatDuration(seg.start_time) +
             ", duration=" + formatDuration(seg.duration)
     );
 
@@ -667,8 +665,6 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
 
     AVPacket pkt{};
     bool video_started = false;
-    // DTS 是解码时间戳，mpegts 对 DTS 单调递增比较敏感；这里按流记录上一个 DTS 用于兜底修正。
-    std::vector<int64_t> last_dts(input_ctx->nb_streams, AV_NOPTS_VALUE);/** 每个流都有对应的 last_dts */
 
     // seek 到目标时间
     // seek 到当前分片的起始 pts。AVSEEK_FLAG_BACKWARD 表示允许退到前一个关键帧，
@@ -683,8 +679,13 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
         err_msg = "Seek failed: " + std::to_string(ret);
         goto cleanup;
     }
-    avformat_flush(input_ctx);
-    log("debug", "Seek completed for TS segment " + std::to_string(index));
+    log(
+        "debug",
+        "Seek completed for TS segment " +
+        std::to_string(index) +
+        ", targetPts=" +
+        std::to_string(start_pts)
+    );
 
     // 创建输出 ts 容器
     // 创建 MPEG-TS 输出容器；这里没有输出文件名，因为后面会接内存 IO。
@@ -758,8 +759,8 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
 
     // 关键参数：
     // - mpegts_flags=resend_headers：确保每个切片都包含完整的 header
-    // resend_headers 会重复写 PAT/PMT 等节目表信息；initial_discontinuity 告诉播放器该片段可能不是连续录制出来的。
-    av_dict_set(&opts, "mpegts_flags", "resend_headers+initial_discontinuity", 0); // 保证任意切片都能独立播放，initial_discontinuity 表示时间戳可能不连续
+    // resend_headers 会重复写 PAT/PMT 等节目表信息；所有 segment 属于同一条连续 VOD 时间轴。
+    av_dict_set(&opts, "mpegts_flags", "resend_headers", 0);
     // - 独立分片不需要 muxer 做长时间缓存
     // - 前端按需请求
     // - 减少首帧延迟
@@ -805,84 +806,75 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
             continue;
         }
 
-        if (!video_started && in_index != video_stream_index) {
-            av_packet_unref(&pkt);
-            continue;
-        }
-
         AVStream* in_stream = input_ctx->streams[in_index];
         AVStream* out_stream = output_ctx->streams[stream_map[in_index]];
 
         if (in_index == video_stream_index) {
-            // 结束处理不要判断下一帧是不是关键帧
-            // 使用 pts 判断，pts 是整数
+            if (pkt.pts == AV_NOPTS_VALUE) {
+                av_packet_unref(&pkt);
+                continue;
+            }
+
             if (pkt.pts >= end_pts) {
                 av_packet_unref(&pkt);
                 break;
             }
 
             if (!video_started) {
+                // BACKWARD seek may return a keyframe before the target boundary.
+                if (pkt.pts < start_pts) {
+                    av_packet_unref(&pkt);
+                    continue;
+                }
+
                 if (!(pkt.flags & AV_PKT_FLAG_KEY)) {
                     av_packet_unref(&pkt);
                     continue;
                 }
-                // 视频第一帧必须是 key frame，未开始播放时只要不是关键帧就跳过
+
                 video_started = true;
+                const double delta =
+                    (pkt.pts - start_pts) *
+                    av_q2d(video_time_base);
+
+                log(
+                    "debug",
+                    "Segment " + std::to_string(index) +
+                    " actualStartPts=" + std::to_string(pkt.pts) +
+                    ", targetStartPts=" + std::to_string(start_pts) +
+                    ", startDelta=" + formatDuration(delta)
+                );
             }
+        } else if (!video_started) {
+            av_packet_unref(&pkt);
+            continue;
         }
 
-        // 取对应流的 last_dts
-        int64_t& last_t = last_dts[in_index];
-
-        // 不同容器/流的 time_base 可能不同，写入输出流前必须把 pts/dts/duration 换算到输出流时间基。
+        // Convert packet timestamps to the output stream time base without rewriting PTS/DTS values.
         av_packet_rescale_ts(&pkt, in_stream->time_base, out_stream->time_base);
-
-        // 有些输入流缺 dts，muxer 又需要它；这里用 pts 兜底。
-        if (pkt.dts == AV_NOPTS_VALUE && pkt.pts != AV_NOPTS_VALUE) {
-            pkt.dts = pkt.pts;
-        }
-
-        // 正常情况下 dts <= pts；遇到异常时间戳时做一次保守修正，避免 muxer 拒绝写入。
-        if (pkt.dts != AV_NOPTS_VALUE && pkt.pts != AV_NOPTS_VALUE && pkt.dts > pkt.pts) {
-            pkt.pts =
-                pkt.dts = pkt.pts + pkt.dts + last_t + 1
-                - FFMIN3(pkt.pts, pkt.dts, last_t + 1)
-                - FFMAX3(pkt.pts, pkt.dts, last_t + 1);
-        }
-
-        AVCodecParameters* codecpar = in_stream->codecpar;
-        if ((codecpar->codec_type == AVMEDIA_TYPE_AUDIO || codecpar->codec_type == AVMEDIA_TYPE_VIDEO || codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE) &&
-            pkt.dts != AV_NOPTS_VALUE &&
-            last_t != AV_NOPTS_VALUE
-        ) {
-            int64_t max = last_t + !(output_ctx->oformat->flags & AVFMT_TS_NONSTRICT);
-            // 同一条流的 dts 需要单调递增；如果输入容器时间戳回退，这里向前抬到合法值。
-            if (pkt.dts < max) {
-                if (pkt.pts >= pkt.dts) {
-                    pkt.pts = FFMAX(pkt.pts, max);
-                }
-                pkt.dts = max;
-            }
-        }
-
-        last_t = pkt.dts;
 
         pkt.stream_index = stream_map[in_index];
 
         pkt.pos = -1;
 
         if (bsf && in_index == video_stream_index) {
-            // bsf 使用“送入 packet -> 取出 packet”的模型。
-            // 送进去后，packet 可能被 bsf 接管、改写或延迟输出，所以不要按普通路径重复写入。
-            // pkt becomes owned by bsf
-            // send_packet 后不应该再 unref 原 packet
-            if (av_bsf_send_packet(bsf, &pkt) < 0) {
+            int bsf_ret = av_bsf_send_packet(bsf, &pkt);
+            if (bsf_ret < 0) {
                 av_packet_unref(&pkt);
                 continue;
             }
 
-            // 一个输入 packet 可能对应 0 个、1 个或多个输出 packet，因此要循环 receive。
-            while (av_bsf_receive_packet(bsf, &pkt) == 0) {
+            while (true) {
+                bsf_ret = av_bsf_receive_packet(bsf, &pkt);
+                if (bsf_ret == AVERROR(EAGAIN) || bsf_ret == AVERROR_EOF) {
+                    break;
+                }
+                if (bsf_ret < 0) {
+                    av_packet_unref(&pkt);
+                    break;
+                }
+
+                pkt.stream_index = stream_map[video_stream_index];
                 if (av_interleaved_write_frame(output_ctx, &pkt) < 0) {
                     av_packet_unref(&pkt);
                     break;
@@ -901,17 +893,25 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
 
     // 写 trailer
     if (bsf) {
-        // drain：通知 bsf “输入已经结束”，把过滤器内部缓存的尾部 packet 全部吐出来。
-        // 有些过滤器会暂存数据等待上下文，不 drain 可能导致最后几个 packet 没被写进 ts。
         log("debug", "Draining bitstream filter for segment " + std::to_string(index));
-        av_bsf_send_packet(bsf, nullptr);
-        while (av_bsf_receive_packet(bsf, &pkt) == 0) {
-            pkt.stream_index = stream_map[video_stream_index];
-            if (av_interleaved_write_frame(output_ctx, &pkt) < 0) {
+        int bsf_ret = av_bsf_send_packet(bsf, nullptr);
+        if (bsf_ret >= 0) {
+            while (true) {
+                bsf_ret = av_bsf_receive_packet(bsf, &pkt);
+                if (bsf_ret == AVERROR(EAGAIN) || bsf_ret == AVERROR_EOF) {
+                    break;
+                }
+                if (bsf_ret < 0) {
+                    break;
+                }
+
+                pkt.stream_index = stream_map[video_stream_index];
+                if (av_interleaved_write_frame(output_ctx, &pkt) < 0) {
+                    av_packet_unref(&pkt);
+                    break;
+                }
                 av_packet_unref(&pkt);
-                break;
             }
-            av_packet_unref(&pkt);
         }
     }
 
