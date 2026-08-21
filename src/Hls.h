@@ -26,11 +26,11 @@ extern "C" {
 struct HlsSegment {
     int index = 0;
 
-    // All segment boundaries use the video stream time_base.
+    // 所有分片边界均以视频流的时间基表示。
     int64_t start_pts = AV_NOPTS_VALUE;
     int64_t end_pts = AV_NOPTS_VALUE;
 
-    // Used only for m3u8/subtitle output, not as the media timeline source.
+    // 仅用于 m3u8 和字幕输出，不作为媒体时间轴基准。
     double duration = 0.0;
 };
 

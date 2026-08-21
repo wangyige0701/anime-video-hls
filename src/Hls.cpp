@@ -4,87 +4,87 @@
 
 namespace {
 
-// FFmpeg 的很多 API 返回负数错误码；av_strerror 可以把它转成人能看懂的错误文本。
-std::string ffError(int ret) {
-    char err[AV_ERROR_MAX_STRING_SIZE] = {0};
-    av_strerror(ret, err, sizeof(err));
-    return std::string(err);
-}
-
-// MPEG-TS 容器并不是任意音频编码都能直接封装。
-// 这里列出常见且 TS muxer 支持度较好的音频编码；不在列表里的音频流会被跳过，避免写 header 或 packet 时失败。
-bool isTsAudioCodec(AVCodecID codec_id) {
-    switch (codec_id) {
-        case AV_CODEC_ID_AAC:
-        case AV_CODEC_ID_MP2:
-        case AV_CODEC_ID_MP3:
-        case AV_CODEC_ID_AC3:
-        case AV_CODEC_ID_EAC3:
-        case AV_CODEC_ID_DTS:
-        case AV_CODEC_ID_TRUEHD:
-            return true;
-        default:
-            // 其他音频编码暂不直接写入 TS，避免 muxer 在写 header 或 packet 时失败。
-            return false;
+    // FFmpeg 的很多 API 返回负数错误码；av_strerror 可以把它转成人能看懂的错误文本。
+    std::string ffError(int ret) {
+        char err[AV_ERROR_MAX_STRING_SIZE] = { 0 };
+        av_strerror(ret, err, sizeof(err));
+        return std::string(err);
     }
-}
 
-// 本项目的 ts 分片只承载“主视频流 + 可进入 TS 的音频流”。
-// 字幕流单独转成 WebVTT 分片，不混进 MPEG-TS，方便 HLS 通过 EXT-X-MEDIA 引用。
-bool shouldMuxToTs(const AVCodecParameters* codecpar, bool is_primary_video) {
-    if (!codecpar) {
+    // MPEG-TS 容器并不是任意音频编码都能直接封装。
+    // 这里列出常见且 TS muxer 支持度较好的音频编码；不在列表里的音频流会被跳过，避免写 header 或 packet 时失败。
+    bool isTsAudioCodec(AVCodecID codec_id) {
+        switch (codec_id) {
+            case AV_CODEC_ID_AAC:
+            case AV_CODEC_ID_MP2:
+            case AV_CODEC_ID_MP3:
+            case AV_CODEC_ID_AC3:
+            case AV_CODEC_ID_EAC3:
+            case AV_CODEC_ID_DTS:
+            case AV_CODEC_ID_TRUEHD:
+                return true;
+            default:
+                // 其他音频编码暂不直接写入 TS，避免 muxer 在写 header 或 packet 时失败。
+                return false;
+        }
+    }
+
+    // 本项目的 ts 分片只承载“主视频流 + 可进入 TS 的音频流”。
+    // 字幕流单独转成 WebVTT 分片，不混进 MPEG-TS，方便 HLS 通过 EXT-X-MEDIA 引用。
+    bool shouldMuxToTs(const AVCodecParameters* codecpar, bool is_primary_video) {
+        if (!codecpar) {
+            return false;
+        }
+
+        if (codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+            return is_primary_video;
+        }
+
+        if (codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
+            return isTsAudioCodec(codecpar->codec_id);
+        }
+
         return false;
     }
 
-    if (codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
-        return is_primary_video;
+    // avcodec_parameters_copy 只复制编码参数；time_base、帧率、SAR、metadata 属于 AVStream 层面的信息。
+    // remux 时补齐这些字段，可以减少播放器遇到时间戳、画面比例或轨道信息异常的概率。
+    void copyStreamProperties(AVStream* out_stream, AVStream* in_stream) {
+        out_stream->time_base = in_stream->time_base;
+        out_stream->avg_frame_rate = in_stream->avg_frame_rate;
+        out_stream->r_frame_rate = in_stream->r_frame_rate;
+        out_stream->sample_aspect_ratio = in_stream->sample_aspect_ratio;
+        out_stream->start_time = AV_NOPTS_VALUE;
+        av_dict_copy(&out_stream->metadata, in_stream->metadata, 0);
     }
 
-    if (codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
-        return isTsAudioCodec(codecpar->codec_id);
+    // pts 是流自己的时间单位，必须乘以 time_base 才能得到秒。
+    // 字幕时间也遵守这个规则；后续再叠加字幕事件内部的 display_time。
+    double subtitleTimeBase(AVStream* st, int64_t pts) {
+        if (!st || pts == AV_NOPTS_VALUE) {
+            return 0;
+        }
+        return pts * av_q2d(st->time_base);
     }
 
-    return false;
-}
-
-// avcodec_parameters_copy 只复制编码参数；time_base、帧率、SAR、metadata 属于 AVStream 层面的信息。
-// remux 时补齐这些字段，可以减少播放器遇到时间戳、画面比例或轨道信息异常的概率。
-void copyStreamProperties(AVStream* out_stream, AVStream* in_stream) {
-    out_stream->time_base = in_stream->time_base;
-    out_stream->avg_frame_rate = in_stream->avg_frame_rate;
-    out_stream->r_frame_rate = in_stream->r_frame_rate;
-    out_stream->sample_aspect_ratio = in_stream->sample_aspect_ratio;
-    out_stream->start_time = AV_NOPTS_VALUE;
-    av_dict_copy(&out_stream->metadata, in_stream->metadata, 0);
-}
-
-// pts 是流自己的时间单位，必须乘以 time_base 才能得到秒。
-// 字幕时间也遵守这个规则；后续再叠加字幕事件内部的 display_time。
-double subtitleTimeBase(AVStream* st, int64_t pts) {
-    if (!st || pts == AV_NOPTS_VALUE) {
-        return 0;
+    std::string formatDuration(double duration) {
+        // HLS 的 EXTINF 时长通常保留小数；这里统一保留 3 位，生成类似 2.000 的文本。
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(3) << duration;
+        return oss.str();
     }
-    return pts * av_q2d(st->time_base);
-}
 
-std::string formatDuration(double duration) {
-    // HLS 的 EXTINF 时长通常保留小数；这里统一保留 3 位，生成类似 2.000 的文本。
-    std::ostringstream oss;
-    oss << std::fixed << std::setprecision(3) << duration;
-    return oss.str();
-}
+    std::string codecName(AVCodecID codec_id) {
+        // 把 FFmpeg 的 codec id 转成可读名称，便于 Node 端日志展示，例如 h264、aac、ass。
+        const char* name = avcodec_get_name(codec_id);
+        return name ? std::string(name) : "unknown";
+    }
 
-std::string codecName(AVCodecID codec_id) {
-    // 把 FFmpeg 的 codec id 转成可读名称，便于 Node 端日志展示，例如 h264、aac、ass。
-    const char* name = avcodec_get_name(codec_id);
-    return name ? std::string(name) : "unknown";
-}
-
-std::string mediaTypeName(AVMediaType type) {
-    // 把 AVMEDIA_TYPE_* 转成 video/audio/subtitle 等字符串，日志里比数字直观。
-    const char* name = av_get_media_type_string(type);
-    return name ? std::string(name) : "unknown";
-}
+    std::string mediaTypeName(AVMediaType type) {
+        // 把 AVMEDIA_TYPE_* 转成 video/audio/subtitle 等字符串，日志里比数字直观。
+        const char* name = av_get_media_type_string(type);
+        return name ? std::string(name) : "unknown";
+    }
 
 }
 
@@ -295,7 +295,7 @@ Hls::Hls(
 
         last_video_pts = pkt.pts;
 
-        // Only keyframes define segment boundaries.
+        // HLS 分片最好从关键帧开始，否则播放器解码一个新 ts 时可能缺少参考帧而花屏或黑屏。
         if (!(pkt.flags & AV_PKT_FLAG_KEY)) {
             av_packet_unref(&pkt);
             continue;
@@ -335,7 +335,7 @@ Hls::Hls(
         if (i + 1 < segments.size()) {
             segments[i].end_pts = segments[i + 1].start_pts;
         } else if (last_video_pts != AV_NOPTS_VALUE) {
-            // Include the final video packet in the last segment.
+            // 最后一个视频数据包归入最后一个分片。
             segments[i].end_pts = last_video_pts + 1;
         } else {
             segments[i].end_pts = segments[i].start_pts + 1;
@@ -816,12 +816,14 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
             }
 
             if (pkt.pts >= end_pts) {
+                // 一旦大于或等于分片结束时间，就停止读取，因为此时已经属于下一个分片。
+                // 这样可以确保每个分片只包含当前分片的时间范围内的数据。
                 av_packet_unref(&pkt);
                 break;
             }
 
             if (!video_started) {
-                // BACKWARD seek may return a keyframe before the target boundary.
+                // 向后查找可能定位到目标时间点之前的关键帧。
                 if (pkt.pts < start_pts) {
                     av_packet_unref(&pkt);
                     continue;
@@ -850,7 +852,7 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
             continue;
         }
 
-        // Convert packet timestamps to the output stream time base without rewriting PTS/DTS values.
+        // 将数据包时间戳转换为输出流时间基，但不重写 PTS/DTS 数值。
         av_packet_rescale_ts(&pkt, in_stream->time_base, out_stream->time_base);
 
         pkt.stream_index = stream_map[in_index];
@@ -858,6 +860,8 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
         pkt.pos = -1;
 
         if (bsf && in_index == video_stream_index) {
+            // bsf 使用“送入 packet -> 取出 packet”的模型。
+            // 送进去后，packet 可能被 bsf 接管、改写或延迟输出，所以不要按普通路径重复写入。
             int bsf_ret = av_bsf_send_packet(bsf, &pkt);
             if (bsf_ret < 0) {
                 av_packet_unref(&pkt);
@@ -893,6 +897,8 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
 
     // 写 trailer
     if (bsf) {
+        // drain：通知 bsf “输入已经结束”，把过滤器内部缓存的尾部 packet 全部吐出来。
+        // 有些过滤器会暂存数据等待上下文，不 drain 可能导致最后几个 packet 没被写进 ts。
         log("debug", "Draining bitstream filter for segment " + std::to_string(index));
         int bsf_ret = av_bsf_send_packet(bsf, nullptr);
         if (bsf_ret >= 0) {
