@@ -1,6 +1,7 @@
 // Hls.cpp
 
 #include <Hls.h>
+#include <FFmpegLog.h>
 
 namespace {
 
@@ -96,6 +97,7 @@ Hls::Hls(
     LogCallback log_callback,
     int context_pool_size
 ) : input_path(input_path), media_m3u8_name(media_m3u8_name), subtitle_m3u8_name(subtitle_m3u8_name), log_callback(log_callback), pool_size(std::max(1, context_pool_size)) {
+    FFmpegLogScope ffmpeg_log_scope(log_callback);
     AVFormatContext* input_ctx = nullptr;
 
     log("debug", "Opening input: " + input_path);
@@ -447,6 +449,7 @@ Hls::Hls(
 }
 
 Hls::~Hls() {
+    FFmpegLogScope ffmpeg_log_scope(log_callback);
     std::vector<AVFormatContext*> ctx_pool_copy;
     {
         std::unique_lock<std::mutex> lock(ctx_pool_mutex);
@@ -624,6 +627,8 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
     if (index < 0 || index >= segments.size()) {
         return segment_data;
     }
+
+    FFmpegLogScope ffmpeg_log_scope(log_callback);
 
     int ret = 0;
     std::string err_msg;

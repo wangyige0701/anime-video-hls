@@ -2,6 +2,7 @@
 
 #include <hls_napi.h>
 #include <hls_ts_worker.h>
+#include <FFmpegLog.h>
 
 #include <cmath>
 #include <limits>
@@ -18,6 +19,9 @@ struct LogMessage {
 }
 
 Napi::Object HlsNapi::Init(Napi::Env env, Napi::Object exports) {
+    // addon 加载时只注册一次全局 FFmpeg callback，后续由 Hls 操作作用域绑定实例日志。
+    initFFmpegLogging();
+
     Napi::Function ctor = DefineClass(env, "Hls", {
         InstanceMethod("size", &HlsNapi::size),
         InstanceMethod("master", &HlsNapi::master),
