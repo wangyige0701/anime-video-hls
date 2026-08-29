@@ -10,6 +10,8 @@
 - remux 不解码、不重编码，也不主动重写原始 PTS/DTS，只在写入输出流前用 `av_packet_rescale_ts()` 转换时间基。
 - H.264/H.265 在需要时经过 `h264_mp4toannexb` 或 `hevc_mp4toannexb` BSF，转换为 MPEG-TS 需要的 Annex B 码流；字幕则单独解码并生成 WebVTT 分片。
 - media/subtitle m3u8 共享同一组分片序号和时间范围，TS 使用 `resend_headers` 确保每个分片包含 PAT/PMT 等必要信息，整体仍是连续的 VOD 时间轴。
+- `HlsImageTrack` 使用同一组 `HlsSegment` 生成 hls.js 1.7 图片 I-frame 轨道；图片在请求时才解码、缩放和编码，不参与 TS remux，也不改变视频或字幕时间轴。
+- Node 首次调用 `image(index)` 时，`HlsImageTaskPool` 才创建独立 `std::thread`；图片任务不占用现有 libuv TS Worker，并由 `imageMaxConcurrency` 限制单实例最大线程数。
 
 ## 时间轴与分片边界
 
@@ -20,6 +22,7 @@
 3. **`seek(BACKWARD)` 后必须丢弃 `start_pts` 之前的数据，并等待真正的起始 KEY。** 在视频起始关键帧确认前，任何音频 packet 也不得写入当前 segment。
 4. **Remux 阶段不要人为修改正常 PTS/DTS，只做 `av_packet_rescale_ts()`。** B-frame 的 `PTS != DTS` 或 `pts < dts` 可能是正常编码结果。
 5. **所有 TS 属于连续 VOD 时间轴，不使用 `initial_discontinuity` / `EXT-X-DISCONTINUITY`。**
+6. **每个现有视频 segment 最多对应一张预览图。** 图片使用该段 `start_pts` 的关键帧；`end_pts` 是下一段的 `start_pts` 且不属于当前段，禁止把结束关键帧重复写进当前图片分片。
 
 ### 只使用视频 PTS
 
@@ -76,6 +79,43 @@ double seg_end_time = seg.end_pts * video_tb;
 
 `SubtitleSegment::start_time` 和 `duration` 只用于 WebVTT 内容和字幕 m3u8，不得成为视频分片边界的反向来源。media m3u8 保持 `EXT-X-TARGETDURATION`、`EXTINF`、VOD 和 `ENDLIST` 的现有生成方式，不因本次时间轴修复增加 discontinuity 标签。
 
+## JPEG I-frame 图片轨道
+
+### 协议与接口
+
+hls.js 1.7 使用 JPEG I-frame variant，而不是 `EXT-X-IMAGE-STREAM-INF` 或雪碧图协议：
+
+- `Hls::master()` 通过 `#EXT-X-I-FRAME-STREAM-INF` 声明图片轨道，`CODECS` 必须是 `mjpg`。
+- `HlsImageTrack::playlist()` 输出 `#EXT-X-I-FRAMES-ONLY` VOD playlist，并通过 `EXT-X-MAP` 引用独立 fMP4 初始化段。
+- 每个 `.m4s` 只能包含一个 JPEG sample，结构为 `moof + mdat`；hls.js 会直接把 `mdat` payload 作为 `image/jpeg`。
+- Node 构造参数 `imageM3u8Name` 控制图片 m3u8 文件名，同时派生 `<name>_init.mp4` 初始化段名称。
+- N-API 暴露 `image_m3u8()`、`image_init()` 和异步 `image(index)`；只有 `image(index)` 会触发解码和工作线程创建。
+
+图片 playlist 必须逐项复用 `HlsSegment::index` 和 `duration`。图片 sample 的 PTS 与 duration 从 `start_pts/end_pts` 使用 `av_rescale_q()` 转到 90kHz 时间基，不允许用 `duration` 浮点值反推整数时间戳。
+
+### 模块职责
+
+- `src/HlsImageTrack.cpp/.h`：图片 playlist、独立 decoder session pool、GPU/CPU 帧处理、受限大小 JPEG 编码、fMP4 封装和按字节 LRU 缓存。
+- `src/hls_image_task_pool.cpp/.h`：Node 图片 Promise 与专用原生线程之间的桥接；不得把图片解码重新放入 `TsWorker` 或 `TsTaskScheduler`。
+- `src/Hls.cpp/.h`：只负责创建图片轨道、在 master 中声明轨道以及转发图片接口；图片实现不得继续堆积到 `Hls.cpp`。
+- `src/hls_napi.cpp/.h`：校验 `imageM3u8Name` 和正整数 `imageMaxConcurrency`，并在第一次 `image(index)` 时懒创建线程池。
+
+### 解码、GPU 与大小约束
+
+图片请求使用独立 `AVFormatContext`/`AVCodecContext`，不得借用或阻塞 TS context pool。seek 后只 flush decoder，通过 `AVSEEK_FLAG_BACKWARD` 定位并丢弃 `start_pts` 之前的 packet，不在 seek 后额外调用 `avformat_flush()`。
+
+硬件后端按运行时能力探测：Windows 优先 QSV、CUDA、D3D11VA，其他平台优先 VAAPI、QSV、CUDA。CUDA/QSV 硬件帧应先通过 `scale_cuda`/`scale_qsv` 缩到预览尺寸，再下载到 CPU，避免传输原始全分辨率帧；没有稳定 GPU 缩放路径时才允许 `av_hwframe_transfer_data()` 后使用 swscale。硬件设备或解码器初始化失败必须自动退回软件解码。
+
+当前输出画布固定为 320x180，保持原图比例并补黑边。JPEG 使用软件 MJPEG encoder 做质量二分，因为当前 NVIDIA 后端没有 MJPEG encoder，且软件编码更容易执行严格大小控制。成功返回的完整 `.m4s` 必须不超过 50KB：JPEG payload 预留 MP4 box 开销，封装后再次检查总字节数；无法压到上限时返回明确错误，不得发送超限数据。
+
+### 并发、缓存与生命周期
+
+- `imageMaxConcurrency` 默认值为 1，表示单个 Hls Node 实例最多创建的图片工作线程数；构造、master、图片 playlist 和 init 请求都不能提前创建这些线程，首次及后续图片请求也只按实际排队并发逐个扩容。
+- 相同分片的并发请求必须 single-flight，后到请求等待首个生成结果，不能重复占用 decoder/GPU。
+- decoder session 随图片线程并发按需创建并复用；JPEG fMP4 使用按总字节限制的 LRU，不能缓存全尺寸解码帧。
+- 图片 Worker 持有 `shared_ptr<Hls>`，保证 Node `destroy()` 后已提交任务仍可安全结束；Hls 析构前不会销毁正在被图片任务使用的轨道。
+- 图片线程通过 `Napi::ThreadSafeFunction` 回到 JS 线程 resolve/reject Promise，后台线程禁止直接操作 JS 对象。
+
 ## 架构文档同步要求
 
 每次修改项目代码、构建配置或运行流程时，都必须同步检查并维护本 `AGENTS.md`。凡是影响项目架构、模块职责、调用关系、数据结构、关键处理流程、外部接口、构建方式、运行约束或验证方法的内容，都应在同一次修改中整理到本文档，确保后续开发可以直接查到当前实现方式和约束。
@@ -94,6 +134,8 @@ double seg_end_time = seg.end_pts * video_tb;
 - `src/hls_ts_worker.h`
 - context pool 的生命周期逻辑
 - 字幕解析、WebVTT 生成、N-API Worker 或全局并发调度
+
+如果需求明确涉及新的 Node 接口或独立任务类型，可以修改对应 N-API 文件，但应新增独立模块和调度器，避免改变 TS Worker 与现有全局并发语义。
 
 保持修改范围集中，便于判断画面循环、严重错位和音画不同步问题究竟来自哪一层。
 
@@ -119,3 +161,5 @@ double seg_end_time = seg.end_pts * video_tb;
 2. 使用项目现有的 `npm run build:q` 或等价 CMake 构建，确认 C++ 源文件能够编译；若链接阶段因正在运行的 Node 进程占用 `hls.node` 失败，应记录为环境占用问题并在释放文件后重试。
 3. 针对曾出现循环的视频请求连续的 `0.ts`、`1.ts`、`2.ts`、`3.ts`，检查 `actualStartPts`、`targetStartPts`、`startDelta` 是否接近预期。
 4. 同时观察 FFmpeg 是否继续报告 `non monotonically increasing dts`、`pts < dts` 或 `Timestamps are unset`，并优先追查原始 PTS/DTS，而不是恢复全局人工修正。
+5. 图片轨道变更后使用 hls.js 1.7 parser 确认 master 被识别为 `imageCodec=mjpg`；用 `ffprobe` 检查 `init.mp4 + N.m4s` 为 320x180、`mjpg`、单个 key sample，并确认 `mdat` 是完整 JPEG。
+6. 至少连续请求两个图片分片，确认每个完整 `.m4s` 小于等于 50KB、PTS 对应各自 `start_pts`，并验证 GPU 可用和软件 fallback 两条路径不会改变 TS 输出。

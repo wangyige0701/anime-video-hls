@@ -1,6 +1,7 @@
 // Hls.cpp
 
 #include <Hls.h>
+#include <HlsImageTrack.h>
 #include <FFmpegLog.h>
 
 namespace {
@@ -95,7 +96,8 @@ Hls::Hls(
     std::string media_m3u8_name,
     std::string subtitle_m3u8_name,
     LogCallback log_callback,
-    int context_pool_size
+    int context_pool_size,
+    std::string image_m3u8_name
 ) : input_path(input_path), media_m3u8_name(media_m3u8_name), subtitle_m3u8_name(subtitle_m3u8_name), log_callback(log_callback), pool_size(std::max(1, context_pool_size)) {
     FFmpegLogScope ffmpeg_log_scope(log_callback);
     AVFormatContext* input_ctx = nullptr;
@@ -441,6 +443,15 @@ Hls::Hls(
     // 否则后续 acquireCtx 会把它当作“池外 context”，使实际并发数比 pool_size 多 1。
     current_pool_size = 1;
     releaseCtx(input_ctx);
+    image_track = std::make_unique<HlsImageTrack>(
+        input_path,
+        std::move(image_m3u8_name),
+        video_stream_index,
+        video_time_base,
+        segments,
+        &Hls::imageLog,
+        this
+    );
     log(
         "info",
         "HLS prepared: segments=" + std::to_string(segments.size()) +
@@ -482,6 +493,9 @@ std::vector<uint8_t> Hls::master() {
 
     std::ostringstream oss;
     oss << "#EXTM3U\n";
+    if (image_track) {
+        oss << image_track->masterTag();
+    }
 
     std::string auto_select_lang;
     bool is_first = true;
@@ -619,6 +633,18 @@ std::vector<uint8_t> Hls::subtitle(int stream_index, int index) {
     }
 
     return track.segments[index].data;
+}
+
+std::vector<uint8_t> Hls::image_m3u8() {
+    return image_track ? image_track->playlist() : std::vector<uint8_t>{};
+}
+
+std::vector<uint8_t> Hls::image_init() {
+    return image_track ? image_track->initSegment() : std::vector<uint8_t>{};
+}
+
+std::vector<uint8_t> Hls::image(int index) {
+    return image_track ? image_track->segment(index) : std::vector<uint8_t>{};
 }
 
 std::vector<uint8_t> Hls::generateSegment(int index) {
@@ -1153,6 +1179,12 @@ void Hls::log(const std::string& level, const std::string& message) const {
     // level 当前约定为 debug/info/warn/error，message 是可读文本。
     if (log_callback) {
         log_callback(level, message);
+    }
+}
+
+void Hls::imageLog(void* opaque, const std::string& level, const std::string& message) {
+    if (opaque) {
+        static_cast<Hls*>(opaque)->log(level, message);
     }
 }
 

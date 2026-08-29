@@ -23,6 +23,8 @@ extern "C" {
 #include <algorithm>
 #include <unordered_map>
 
+class HlsImageTrack;
+
 struct HlsSegment {
     int index = 0;
 
@@ -67,7 +69,8 @@ public:
         std::string media_m3u8_name = "media",
         std::string subtitle_m3u8_name = "subtitle",
         LogCallback log_callback = nullptr,
-        int context_pool_size = 1
+        int context_pool_size = 1,
+        std::string image_m3u8_name = "image"
     );
     ~Hls();
 
@@ -95,6 +98,12 @@ public:
 
     std::vector<uint8_t> subtitle(int stream_index, int index);
 
+    std::vector<uint8_t> image_m3u8();
+
+    std::vector<uint8_t> image_init();
+
+    std::vector<uint8_t> image(int index);
+
     int size() const { return segments.size(); }
 
 private:
@@ -113,6 +122,7 @@ private:
     std::vector<HlsSegment> segments; /** 视频切片信息 */
 
     std::unordered_map<int, SubtitleTrack> subtitle_tracks; /** 字幕轨道信息 */
+    std::unique_ptr<HlsImageTrack> image_track; /** 独立的 JPEG I-frame 预览图轨道 */
 
     // 解复用池
     std::vector<AVFormatContext*> ctx_pool;
@@ -139,6 +149,7 @@ private:
     std::string createVTT(const SubtitleItem& item);
     std::string format_time(double t);
     void log(const std::string& level, const std::string& message) const;
+    static void imageLog(void* opaque, const std::string& level, const std::string& message);
 
     AVFormatContext* acquireCtx();
     void releaseCtx(AVFormatContext* ctx);

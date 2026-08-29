@@ -2,6 +2,7 @@
 
 #include <hls_napi.h>
 #include <hls_ts_worker.h>
+#include <hls_image_task_pool.h>
 #include <FFmpegLog.h>
 
 #include <cmath>
@@ -29,6 +30,9 @@ Napi::Object HlsNapi::Init(Napi::Env env, Napi::Object exports) {
         InstanceMethod("ts", &HlsNapi::ts),
         InstanceMethod("subtitle_m3u8", &HlsNapi::subtitle_m3u8),
         InstanceMethod("subtitle", &HlsNapi::subtitle),
+        InstanceMethod("image_m3u8", &HlsNapi::image_m3u8),
+        InstanceMethod("image_init", &HlsNapi::image_init),
+        InstanceMethod("image", &HlsNapi::image),
 
         InstanceMethod("destroy", &HlsNapi::destroy),
 
@@ -60,8 +64,10 @@ HlsNapi::HlsNapi(const Napi::CallbackInfo& info) : Napi::ObjectWrap<HlsNapi>(inf
     int64_t duration = 2;
     std::string media_m3u8_name = "media";
     std::string subtitle_m3u8_name = "subtitle";
+    std::string image_m3u8_name = "image";
     Hls::LogCallback log_callback = nullptr;
     int64_t context_pool_size = 1;
+    int64_t image_max_concurrency = 1;
 
     if (info.Length() >= 2) {
         Napi::Object options = info[1].As<Napi::Object>();
@@ -97,6 +103,33 @@ HlsNapi::HlsNapi(const Napi::CallbackInfo& info) : Napi::ObjectWrap<HlsNapi>(inf
 
         if (options.Has("subtitleM3u8Name") && options.Get("subtitleM3u8Name").IsString()) {
             subtitle_m3u8_name = options.Get("subtitleM3u8Name").As<Napi::String>().Utf8Value();
+        }
+
+        if (options.Has("imageM3u8Name")) {
+            Napi::Value imageM3u8Name = options.Get("imageM3u8Name");
+            if (!imageM3u8Name.IsString()) {
+                Napi::TypeError::New(env, "Expected a string for options.imageM3u8Name").ThrowAsJavaScriptException();
+                return;
+            }
+            image_m3u8_name = imageM3u8Name.As<Napi::String>().Utf8Value();
+            if (image_m3u8_name.empty()) {
+                Napi::TypeError::New(env, "options.imageM3u8Name must not be empty").ThrowAsJavaScriptException();
+                return;
+            }
+        }
+
+        if (options.Has("imageMaxConcurrency")) {
+            Napi::Value imageMaxConcurrency = options.Get("imageMaxConcurrency");
+            if (!imageMaxConcurrency.IsNumber()) {
+                Napi::TypeError::New(env, "Expected a number for options.imageMaxConcurrency").ThrowAsJavaScriptException();
+                return;
+            }
+            double value = imageMaxConcurrency.As<Napi::Number>().DoubleValue();
+            if (!std::isfinite(value) || std::floor(value) != value || value < 1 || value > std::numeric_limits<int>::max()) {
+                Napi::TypeError::New(env, "options.imageMaxConcurrency must be a positive integer").ThrowAsJavaScriptException();
+                return;
+            }
+            image_max_concurrency = static_cast<int64_t>(value);
         }
 
         if (options.Has("onLog")) {
@@ -150,9 +183,11 @@ HlsNapi::HlsNapi(const Napi::CallbackInfo& info) : Napi::ObjectWrap<HlsNapi>(inf
         media_m3u8_name,
         subtitle_m3u8_name,
         log_callback,
-        static_cast<int>(context_pool_size)
+        static_cast<int>(context_pool_size),
+        image_m3u8_name
     );
     task_state = std::make_shared<HlsTaskState>(static_cast<int>(context_pool_size));
+    this->image_max_concurrency = static_cast<int>(image_max_concurrency);
 }
 
 HlsNapi::~HlsNapi() {
@@ -269,6 +304,55 @@ Napi::Value HlsNapi::subtitle(const Napi::CallbackInfo& info) {
     return Napi::Buffer<uint8_t>::Copy(env, buffer.data(), buffer.size());
 }
 
+Napi::Value HlsNapi::image_m3u8(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (!ensureHls(env)) {
+        return env.Null();
+    }
+    std::vector<uint8_t> buffer = hls->image_m3u8();
+    return buffer.empty()
+        ? env.Null()
+        : Napi::Buffer<uint8_t>::Copy(env, buffer.data(), buffer.size());
+}
+
+Napi::Value HlsNapi::image_init(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (!ensureHls(env)) {
+        return env.Null();
+    }
+    try {
+        std::vector<uint8_t> buffer = hls->image_init();
+        return buffer.empty()
+            ? env.Null()
+            : Napi::Buffer<uint8_t>::Copy(env, buffer.data(), buffer.size());
+    } catch (const std::exception& error) {
+        Napi::Error::New(env, error.what()).ThrowAsJavaScriptException();
+        return env.Null();
+    }
+}
+
+Napi::Value HlsNapi::image(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (!ensureHls(env)) {
+        return env.Null();
+    }
+    if (info.Length() < 1 || !info[0].IsNumber()) {
+        Napi::TypeError::New(env, "Expected a number for image segment index").ThrowAsJavaScriptException();
+        return env.Null();
+    }
+    double value = info[0].As<Napi::Number>().DoubleValue();
+    if (!std::isfinite(value) || std::floor(value) != value || value < 0 || value > std::numeric_limits<int>::max()) {
+        Napi::TypeError::New(env, "Image segment index must be a non-negative integer").ThrowAsJavaScriptException();
+        return env.Null();
+    }
+
+    // 专用线程池在 Node 首次真正请求图片时才创建；仅请求 master/image m3u8/init 不创建线程。
+    if (!image_task_pool) {
+        image_task_pool = std::make_unique<HlsImageTaskPool>(image_max_concurrency);
+    }
+    return image_task_pool->submit(env, hls, static_cast<int>(value));
+}
+
 Napi::Value HlsNapi::size(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     if (!ensureHls(env)) {
@@ -288,6 +372,10 @@ Napi::Value HlsNapi::destroy(const Napi::CallbackInfo& info) {
         completion = deferred.Promise();
     }
 
+    if (image_task_pool) {
+        // 停止接收新图片任务，已提交任务仍会完成并通过各自的 shared_ptr 保持 Hls 存活。
+        image_task_pool->stop();
+    }
     hls.reset();
     if (log_tsfn) {
         // 手动 destroy 时同样释放 onLog 桥，避免 JS 回调资源悬挂。

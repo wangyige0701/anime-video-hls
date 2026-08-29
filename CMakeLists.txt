@@ -34,6 +34,8 @@ add_library(hls SHARED
     src/FFmpegLog.cpp
     src/hls_napi.cpp
     src/hls_task_scheduler.cpp
+    src/HlsImageTrack.cpp
+    src/hls_image_task_pool.cpp
 )
 
 # Node addon 后缀 & 前缀
@@ -53,6 +55,8 @@ target_link_libraries(hls
     avformat
     avcodec
     avutil
+    avfilter
+    swscale
     ${CMAKE_CURRENT_SOURCE_DIR}/libnode.dll.a
 )
 
