@@ -33,6 +33,7 @@ add_library(hls SHARED
     src/Hls.cpp
     src/FFmpegLog.cpp
     src/hls_napi.cpp
+    src/hls_napi_options.cpp
     src/hls_task_scheduler.cpp
     src/HlsImageTrack.cpp
     src/hls_image_task_pool.cpp

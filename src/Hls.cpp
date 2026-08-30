@@ -97,7 +97,8 @@ Hls::Hls(
     std::string subtitle_m3u8_name,
     LogCallback log_callback,
     int context_pool_size,
-    std::string image_m3u8_name
+    std::string image_m3u8_name,
+    HlsImageConfig image_config
 ) : input_path(input_path), media_m3u8_name(media_m3u8_name), subtitle_m3u8_name(subtitle_m3u8_name), log_callback(log_callback), pool_size(std::max(1, context_pool_size)) {
     FFmpegLogScope ffmpeg_log_scope(log_callback);
     AVFormatContext* input_ctx = nullptr;
@@ -449,6 +450,7 @@ Hls::Hls(
         video_stream_index,
         video_time_base,
         segments,
+        image_config,
         &Hls::imageLog,
         this
     );

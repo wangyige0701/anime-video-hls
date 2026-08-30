@@ -1,5 +1,7 @@
 #pragma once
 
+#include <hls_image_config.h>
+
 extern "C" {
 #include <libavutil/rational.h>
 }
@@ -30,6 +32,7 @@ public:
         int video_stream_index,
         AVRational video_time_base,
         std::vector<HlsSegment> segments,
+        HlsImageConfig config,
         LogCallback log_callback,
         void* log_opaque
     );
@@ -73,16 +76,9 @@ private:
     int video_stream_index = -1;
     AVRational video_time_base{};
     std::vector<HlsSegment> segments;
+    HlsImageConfig config;
     LogCallback log_callback = nullptr;
     void* log_opaque = nullptr;
-
-    static constexpr int output_width = 320;
-    static constexpr int output_height = 180;
-
-    // JPEG 先预留 MP4 box 开销，封装后仍以 max_segment_bytes 做最终硬限制。
-    static constexpr size_t max_segment_bytes = 50 * 1024;
-    static constexpr size_t max_jpeg_bytes = 46 * 1024;
-    static constexpr size_t max_cache_bytes = 8 * 1024 * 1024;
 
     // 会话按图片线程并发按需创建并复用，池内会话当前没有任务占用。
     std::mutex decoder_mutex;

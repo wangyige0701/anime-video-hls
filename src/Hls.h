@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include <hls_image_config.h>
+
 extern "C" {
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
@@ -70,7 +72,8 @@ public:
         std::string subtitle_m3u8_name = "subtitle",
         LogCallback log_callback = nullptr,
         int context_pool_size = 1,
-        std::string image_m3u8_name = "image"
+        std::string image_m3u8_name = "image",
+        HlsImageConfig image_config = {}
     );
     ~Hls();
 

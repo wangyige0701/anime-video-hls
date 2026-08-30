@@ -3,6 +3,7 @@
 #include <hls_napi.h>
 #include <hls_ts_worker.h>
 #include <hls_image_task_pool.h>
+#include <hls_napi_options.h>
 #include <FFmpegLog.h>
 
 #include <cmath>
@@ -49,145 +50,60 @@ HlsNapi::HlsNapi(const Napi::CallbackInfo& info) : Napi::ObjectWrap<HlsNapi>(inf
         return;
     }
 
-    if (info.Length() >= 2 && !info[1].IsObject()) {
-        Napi::TypeError::New(info.Env(), "Expected an object for options").ThrowAsJavaScriptException();
-        return;
-    }
-
     Napi::Env env = info.Env();
-
-    // 视频路径
-    Napi::String inputPath = info[0].As<Napi::String>();
-    std::string path = inputPath.Utf8Value();
-
-    // 切片时长
-    int64_t duration = 2;
-    std::string media_m3u8_name = "media";
-    std::string subtitle_m3u8_name = "subtitle";
-    std::string image_m3u8_name = "image";
-    Hls::LogCallback log_callback = nullptr;
-    int64_t context_pool_size = 1;
-    int64_t image_max_concurrency = 1;
-
-    if (info.Length() >= 2) {
-        Napi::Object options = info[1].As<Napi::Object>();
-
-        if (options.Has("segmentMinDuration")) {
-            Napi::Value segmentMinDuration = options.Get("segmentMinDuration");
-            if (!segmentMinDuration.IsNumber()) {
-                Napi::TypeError::New(env, "Expected a number for options.segmentMinDuration").ThrowAsJavaScriptException();
-                return;
-            }
-            duration = segmentMinDuration.As<Napi::Number>().Int64Value();
-        }
-
-        if (options.Has("contextPoolSize")) {
-            Napi::Value contextPoolSize = options.Get("contextPoolSize");
-            if (!contextPoolSize.IsNumber()) {
-                Napi::TypeError::New(env, "Expected a number for options.contextPoolSize").ThrowAsJavaScriptException();
-                return;
-            }
-
-            // 池大小会用于限制并发打开的 AVFormatContext 数量，因此要求是可安全转换为 C++ int 的正整数。
-            double value = contextPoolSize.As<Napi::Number>().DoubleValue();
-            if (!std::isfinite(value) || std::floor(value) != value || value < 1 || value > std::numeric_limits<int>::max()) {
-                Napi::TypeError::New(env, "options.contextPoolSize must be a positive integer").ThrowAsJavaScriptException();
-                return;
-            }
-            context_pool_size = static_cast<int64_t>(value);
-        }
-
-        if (options.Has("mediaM3u8Name") && options.Get("mediaM3u8Name").IsString()) {
-            media_m3u8_name = options.Get("mediaM3u8Name").As<Napi::String>().Utf8Value();
-        }
-
-        if (options.Has("subtitleM3u8Name") && options.Get("subtitleM3u8Name").IsString()) {
-            subtitle_m3u8_name = options.Get("subtitleM3u8Name").As<Napi::String>().Utf8Value();
-        }
-
-        if (options.Has("imageM3u8Name")) {
-            Napi::Value imageM3u8Name = options.Get("imageM3u8Name");
-            if (!imageM3u8Name.IsString()) {
-                Napi::TypeError::New(env, "Expected a string for options.imageM3u8Name").ThrowAsJavaScriptException();
-                return;
-            }
-            image_m3u8_name = imageM3u8Name.As<Napi::String>().Utf8Value();
-            if (image_m3u8_name.empty()) {
-                Napi::TypeError::New(env, "options.imageM3u8Name must not be empty").ThrowAsJavaScriptException();
-                return;
-            }
-        }
-
-        if (options.Has("imageMaxConcurrency")) {
-            Napi::Value imageMaxConcurrency = options.Get("imageMaxConcurrency");
-            if (!imageMaxConcurrency.IsNumber()) {
-                Napi::TypeError::New(env, "Expected a number for options.imageMaxConcurrency").ThrowAsJavaScriptException();
-                return;
-            }
-            double value = imageMaxConcurrency.As<Napi::Number>().DoubleValue();
-            if (!std::isfinite(value) || std::floor(value) != value || value < 1 || value > std::numeric_limits<int>::max()) {
-                Napi::TypeError::New(env, "options.imageMaxConcurrency must be a positive integer").ThrowAsJavaScriptException();
-                return;
-            }
-            image_max_concurrency = static_cast<int64_t>(value);
-        }
-
-        if (options.Has("onLog")) {
-            Napi::Value onLog = options.Get("onLog");
-            if (!onLog.IsFunction()) {
-                Napi::TypeError::New(env, "Expected a function for options.onLog").ThrowAsJavaScriptException();
-                return;
-            }
-
-            // ThreadSafeFunction 是 Node-API 提供的跨线程 JS 回调桥。
-            // ts(index) 会在 AsyncWorker 后台线程执行，不能直接调用普通 Napi::Function。
-            log_tsfn = std::make_shared<Napi::ThreadSafeFunction>(
-                Napi::ThreadSafeFunction::New(env, onLog.As<Napi::Function>(), "HlsLog", 0, 1)
-            );
-
-            // Hls 只保存普通 C++ 回调；这里用 weak_ptr 避免 destroy/析构后后台日志还强行持有 JS 回调。
-            std::weak_ptr<Napi::ThreadSafeFunction> weak_log_tsfn = log_tsfn;
-            log_callback = [weak_log_tsfn](const std::string& level, const std::string& message) {
-                auto tsfn = weak_log_tsfn.lock();
-                if (!tsfn) {
-                    return;
-                }
-
-                // NonBlockingCall 只是把任务投递给 JS 线程；因此数据需要堆分配，并在 JS 回调执行后释放。
-                auto* data = new LogMessage{level, message};
-                napi_status status = tsfn->NonBlockingCall(data, [](Napi::Env env, Napi::Function jsCallback, LogMessage* data) {
-                    // Node 端收到的参数为 onLog(level, message)。
-                    jsCallback.Call({
-                        Napi::String::New(env, data->level),
-                        Napi::String::New(env, data->message),
-                    });
-                    delete data;
-                });
-
-                // 如果投递失败，JS 回调不会执行，需要在当前线程释放 data，避免内存泄漏。
-                if (status != napi_ok) {
-                    delete data;
-                }
-            };
-        }
+    HlsNapiConstructorOptions options(env);
+    Napi::Value options_value = info.Length() >= 2 ? info[1] : env.Undefined();
+    if (!parseHlsConstructorOptions(env, options_value, options)) {
+        return;
     }
 
-    if (duration < 1) {
-        Napi::TypeError::New(env, "options.segmentMinDuration must be greater than or equal to 1").ThrowAsJavaScriptException();
-        return;
+    Hls::LogCallback log_callback = nullptr;
+
+    if (options.on_log.IsFunction()) {
+        // ThreadSafeFunction 是 Node-API 提供的跨线程 JS 回调桥。
+        // ts(index) 会在 AsyncWorker 后台线程执行，不能直接调用普通 Napi::Function。
+        log_tsfn = std::make_shared<Napi::ThreadSafeFunction>(
+            Napi::ThreadSafeFunction::New(env, options.on_log.As<Napi::Function>(), "HlsLog", 0, 1)
+        );
+
+        // Hls 只保存普通 C++ 回调；这里用 weak_ptr 避免 destroy/析构后后台日志还强行持有 JS 回调。
+        std::weak_ptr<Napi::ThreadSafeFunction> weak_log_tsfn = log_tsfn;
+        log_callback = [weak_log_tsfn](const std::string& level, const std::string& message) {
+            auto tsfn = weak_log_tsfn.lock();
+            if (!tsfn) {
+                return;
+            }
+
+            // NonBlockingCall 只是把任务投递给 JS 线程；因此数据需要堆分配，并在 JS 回调执行后释放。
+            auto* data = new LogMessage{level, message};
+            napi_status status = tsfn->NonBlockingCall(data, [](Napi::Env env, Napi::Function jsCallback, LogMessage* data) {
+                // Node 端收到的参数为 onLog(level, message)。
+                jsCallback.Call({
+                    Napi::String::New(env, data->level),
+                    Napi::String::New(env, data->message),
+                });
+                delete data;
+            });
+
+            // 如果投递失败，JS 回调不会执行，需要在当前线程释放 data，避免内存泄漏。
+            if (status != napi_ok) {
+                delete data;
+            }
+        };
     }
 
     hls = std::make_shared<Hls>(
-        path,
-        static_cast<int>(duration),
-        media_m3u8_name,
-        subtitle_m3u8_name,
+        info[0].As<Napi::String>().Utf8Value(),
+        options.segment_min_duration,
+        options.media_m3u8_name,
+        options.subtitle_m3u8_name,
         log_callback,
-        static_cast<int>(context_pool_size),
-        image_m3u8_name
+        options.context_pool_size,
+        options.image_m3u8_name,
+        options.image
     );
-    task_state = std::make_shared<HlsTaskState>(static_cast<int>(context_pool_size));
-    this->image_max_concurrency = static_cast<int>(image_max_concurrency);
+    task_state = std::make_shared<HlsTaskState>(options.context_pool_size);
+    image_max_concurrency = options.image_max_concurrency;
 }
 
 HlsNapi::~HlsNapi() {
@@ -393,24 +309,12 @@ Napi::Value HlsNapi::configure(const Napi::CallbackInfo& info) {
     }
 
     Napi::Object options = info[0].As<Napi::Object>();
-    if (!options.Has("globalSegmentConcurrency")) {
-        Napi::TypeError::New(env, "Expected options.globalSegmentConcurrency").ThrowAsJavaScriptException();
+    int global_segment_concurrency = 0;
+    if (!readRequiredPositiveIntegerOption(env, options, "globalSegmentConcurrency", global_segment_concurrency)) {
         return env.Null();
     }
 
-    Napi::Value globalSegmentConcurrency = options.Get("globalSegmentConcurrency");
-    if (!globalSegmentConcurrency.IsNumber()) {
-        Napi::TypeError::New(env, "Expected a number for options.globalSegmentConcurrency").ThrowAsJavaScriptException();
-        return env.Null();
-    }
-
-    double value = globalSegmentConcurrency.As<Napi::Number>().DoubleValue();
-    if (!std::isfinite(value) || std::floor(value) != value || value < 1 || value > std::numeric_limits<int>::max()) {
-        Napi::TypeError::New(env, "options.globalSegmentConcurrency must be a positive integer").ThrowAsJavaScriptException();
-        return env.Null();
-    }
-
-    TsTaskScheduler::instance().configure(static_cast<int>(value));
+    TsTaskScheduler::instance().configure(global_segment_concurrency);
     return env.Undefined();
 }
 

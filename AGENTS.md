@@ -89,6 +89,7 @@ hls.js 1.7 使用 JPEG I-frame variant，而不是 `EXT-X-IMAGE-STREAM-INF` 或�
 - `HlsImageTrack::playlist()` 输出 `#EXT-X-I-FRAMES-ONLY` VOD playlist，并通过 `EXT-X-MAP` 引用独立 fMP4 初始化段。
 - 每个 `.m4s` 只能包含一个 JPEG sample，结构为 `moof + mdat`；hls.js 会直接把 `mdat` payload 作为 `image/jpeg`。
 - Node 构造参数 `imageM3u8Name` 控制图片 m3u8 文件名，同时派生 `<name>_init.mp4` 初始化段名称。
+- Node 构造参数 `imageOutputWidth`、`imageOutputHeight`、`imageMaxSegmentBytes`、`imageMaxJpegBytes`、`imageMaxCacheBytes` 分别控制图片画布尺寸、完整 fMP4/JPEG payload 大小上限和原生 LRU 缓存字节上限。
 - N-API 暴露 `image_m3u8()`、`image_init()` 和异步 `image(index)`；只有 `image(index)` 会触发解码和工作线程创建。
 
 图片 playlist 必须逐项复用 `HlsSegment::index` 和 `duration`。图片 sample 的 PTS 与 duration 从 `start_pts/end_pts` 使用 `av_rescale_q()` 转到 90kHz 时间基，不允许用 `duration` 浮点值反推整数时间戳。
@@ -98,7 +99,8 @@ hls.js 1.7 使用 JPEG I-frame variant，而不是 `EXT-X-IMAGE-STREAM-INF` 或�
 - `src/HlsImageTrack.cpp/.h`：图片 playlist、独立 decoder session pool、GPU/CPU 帧处理、受限大小 JPEG 编码、fMP4 封装和按字节 LRU 缓存。
 - `src/hls_image_task_pool.cpp/.h`：Node 图片 Promise 与专用原生线程之间的桥接；不得把图片解码重新放入 `TsWorker` 或 `TsTaskScheduler`。
 - `src/Hls.cpp/.h`：只负责创建图片轨道、在 master 中声明轨道以及转发图片接口；图片实现不得继续堆积到 `Hls.cpp`。
-- `src/hls_napi.cpp/.h`：校验 `imageM3u8Name` 和正整数 `imageMaxConcurrency`，并在第一次 `image(index)` 时懒创建线程池。
+- `src/hls_napi.cpp/.h`：消费已解析的构造配置、创建日志桥接，并在第一次 `image(index)` 时懒创建线程池。
+- `src/hls_napi_options.cpp/.h`：集中解析和校验 Node 构造配置；图片画布宽高必须是 2..65535 内的正偶数，其他图片数值配置必须为支持范围内的正整数，JPEG 上限不得高于完整分片上限，缓存上限不得低于完整分片上限。
 
 ### 解码、GPU 与大小约束
 
@@ -106,11 +108,12 @@ hls.js 1.7 使用 JPEG I-frame variant，而不是 `EXT-X-IMAGE-STREAM-INF` 或�
 
 硬件后端按运行时能力探测：Windows 优先 QSV、CUDA、D3D11VA，其他平台优先 VAAPI、QSV、CUDA。CUDA/QSV 硬件帧应先通过 `scale_cuda`/`scale_qsv` 缩到预览尺寸，再下载到 CPU，避免传输原始全分辨率帧；没有稳定 GPU 缩放路径时才允许 `av_hwframe_transfer_data()` 后使用 swscale。硬件设备或解码器初始化失败必须自动退回软件解码。
 
-当前输出画布固定为 320x180，保持原图比例并补黑边。JPEG 使用软件 MJPEG encoder 做质量二分，因为当前 NVIDIA 后端没有 MJPEG encoder，且软件编码更容易执行严格大小控制。成功返回的完整 `.m4s` 必须不超过 50KB：JPEG payload 预留 MP4 box 开销，封装后再次检查总字节数；无法压到上限时返回明确错误，不得发送超限数据。
+输出画布默认 320x180，可由 Node 构造配置调整，处理时保持原图比例并补黑边。JPEG 使用软件 MJPEG encoder 做质量二分，因为当前 NVIDIA 后端没有 MJPEG encoder，且软件编码更容易执行严格大小控制。完整 `.m4s` 默认不得超过 50KB，JPEG payload 默认不得超过 46KB：JPEG payload 预留 MP4 box 开销，封装后再次检查总字节数；无法压到配置上限时返回明确错误，不得发送超限数据。
 
 ### 并发、缓存与生命周期
 
 - `imageMaxConcurrency` 默认值为 1，表示单个 Hls Node 实例最多创建的图片工作线程数；构造、master、图片 playlist 和 init 请求都不能提前创建这些线程，首次及后续图片请求也只按实际排队并发逐个扩容。
+- 图片完整分片的原生 LRU 默认上限为 8MiB，可由 `imageMaxCacheBytes` 调整；配置值必须至少能容纳一个最大合法分片。
 - 相同分片的并发请求必须 single-flight，后到请求等待首个生成结果，不能重复占用 decoder/GPU。
 - decoder session 随图片线程并发按需创建并复用；JPEG fMP4 使用按总字节限制的 LRU，不能缓存全尺寸解码帧。
 - 图片 Worker 持有 `shared_ptr<Hls>`，保证 Node `destroy()` 后已提交任务仍可安全结束；Hls 析构前不会销毁正在被图片任务使用的轨道。

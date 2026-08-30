@@ -565,6 +565,7 @@ HlsImageTrack::HlsImageTrack(
     int video_stream_index,
     AVRational video_time_base,
     std::vector<HlsSegment> segments,
+    HlsImageConfig config,
     LogCallback log_callback,
     void* log_opaque
 ) :
@@ -573,6 +574,7 @@ HlsImageTrack::HlsImageTrack(
     video_stream_index(video_stream_index),
     video_time_base(video_time_base),
     segments(std::move(segments)),
+    config(config),
     log_callback(log_callback),
     log_opaque(log_opaque) {}
 
@@ -584,7 +586,7 @@ std::string HlsImageTrack::masterTag() const {
     }
     return
         "#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=200000,CODECS=\"mjpg\",RESOLUTION=" +
-        std::to_string(output_width) + "x" + std::to_string(output_height) +
+        std::to_string(config.output_width) + "x" + std::to_string(config.output_height) +
         ",URI=\"" + m3u8_name + ".m3u8\"\n";
 }
 
@@ -628,8 +630,8 @@ std::vector<uint8_t> HlsImageTrack::initSegment() {
 std::vector<uint8_t> HlsImageTrack::buildInitSegment() {
     std::vector<uint8_t> result = muxJpeg(
         nullptr,
-        output_width,
-        output_height,
+        config.output_width,
+        config.output_height,
         0,
         1,
         true
@@ -835,8 +837,8 @@ std::vector<uint8_t> HlsImageTrack::generateSegment(int index, DecoderSession& s
                 preview = createPreviewFrame(
                     decoded.frame,
                     session.hardware_type,
-                    output_width,
-                    output_height
+                    config.output_width,
+                    config.output_height
                 );
                 return;
             }
@@ -886,14 +888,17 @@ std::vector<uint8_t> HlsImageTrack::generateSegment(int index, DecoderSession& s
     }
     std::vector<uint8_t> jpeg;
     try {
-        jpeg = encodeBoundedJpeg(preview, max_jpeg_bytes);
+        jpeg = encodeBoundedJpeg(preview, config.max_jpeg_bytes);
     } catch (...) {
         av_frame_free(&preview);
         throw;
     }
     av_frame_free(&preview);
     if (jpeg.empty()) {
-        throw std::runtime_error("Image cannot be compressed below 50KB for segment " + std::to_string(index));
+        throw std::runtime_error(
+            "Image cannot be compressed below the configured JPEG byte limit for segment " +
+            std::to_string(index)
+        );
     }
 
     int64_t relative_pts = segment.start_pts - segments.front().start_pts;
@@ -908,15 +913,15 @@ std::vector<uint8_t> HlsImageTrack::generateSegment(int index, DecoderSession& s
     );
     std::vector<uint8_t> result = muxJpeg(
         &jpeg,
-        output_width,
-        output_height,
+        config.output_width,
+        config.output_height,
         sample_pts,
         sample_duration,
         false
     );
-    if (result.empty() || result.size() > max_segment_bytes) {
+    if (result.empty() || result.size() > config.max_segment_bytes) {
         throw std::runtime_error(
-            "Image MP4 exceeds 50KB for segment " + std::to_string(index) +
+            "Image MP4 exceeds the configured segment byte limit for segment " + std::to_string(index) +
             ", bytes=" + std::to_string(result.size())
         );
     }
@@ -931,7 +936,7 @@ std::vector<uint8_t> HlsImageTrack::generateSegment(int index, DecoderSession& s
 
 void HlsImageTrack::insertCache(int index, std::vector<uint8_t> data) {
     // 缓存完整 m4s 而非解码帧，并按总字节数限制内存；调用方已持有 cache_mutex。
-    while (!lru.empty() && cache_bytes + data.size() > max_cache_bytes) {
+    while (!lru.empty() && data.size() > config.max_cache_bytes - cache_bytes) {
         int evicted_index = lru.front();
         lru.pop_front();
         auto evicted = cache.find(evicted_index);
