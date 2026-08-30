@@ -25,7 +25,8 @@ class HlsImageTrack {
 public:
     using LogCallback = void (*)(void*, const std::string&, const std::string&);
 
-    // segments 是构造时的视频分片快照，后续 playlist、图片 PTS 和 sample duration 都以它为准。
+    // segments 是构造时的视频分片快照，后续 playlist、图片 PTS 和 sample duration 都以它为准；
+    // config 是 N-API 校验后的图片配置快照，轨道生命周期内不再受 Node 侧对象变化影响。
     HlsImageTrack(
         std::string input_path,
         std::string m3u8_name,
@@ -76,6 +77,7 @@ private:
     int video_stream_index = -1;
     AVRational video_time_base{};
     std::vector<HlsSegment> segments;
+    // master 声明、init、JPEG/fMP4 大小控制和 LRU 必须读取同一配置，避免对外信息与实际输出不一致。
     HlsImageConfig config;
     LogCallback log_callback = nullptr;
     void* log_opaque = nullptr;

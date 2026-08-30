@@ -102,6 +102,14 @@ hls.js 1.7 使用 JPEG I-frame variant，而不是 `EXT-X-IMAGE-STREAM-INF` 或�
 - `src/hls_napi.cpp/.h`：消费已解析的构造配置、创建日志桥接，并在第一次 `image(index)` 时懒创建线程池。
 - `src/hls_napi_options.cpp/.h`：集中解析和校验 Node 构造配置；图片画布宽高必须是 2..65535 内的正偶数，其他图片数值配置必须为支持范围内的正整数，JPEG 上限不得高于完整分片上限，缓存上限不得低于完整分片上限。
 
+Node 图片配置的处理链路固定为：
+
+1. `HlsNapiConstructorOptions` 先建立兼容默认值；未传 `options` 或省略单个字段时不得清空或改变对应默认值。
+2. `parseHlsConstructorOptions()` 先做逐字段类型、整数性和可转换范围校验，再做 JPEG/分片/缓存的跨字段关系校验；失败时设置 JavaScript `TypeError` 并返回 `false`，`HlsNapi` 必须立即停止构造。
+3. `HlsNapi` 只在全部配置合法后创建日志桥和 `Hls`；`imageMaxConcurrency` 留在 N-API 层控制懒创建的图片线程池，其余 `HlsImageConfig` 传入 `Hls`。
+4. `Hls` 在视频流、time base 和 `HlsSegment` 边界全部确定后创建 `HlsImageTrack`，把时间轴快照与图片配置快照一次性交给轨道。
+5. `HlsImageTrack` 使用同一份配置生成 master `RESOLUTION`、fMP4 init、JPEG payload、最终图片分片及 LRU 缓存，不得在任一消费点重新引入写死常量或不一致的默认值。
+
 ### 解码、GPU 与大小约束
 
 图片请求使用独立 `AVFormatContext`/`AVCodecContext`，不得借用或阻塞 TS context pool。seek 后只 flush decoder，通过 `AVSEEK_FLAG_BACKWARD` 定位并丢弃 `start_pts` 之前的 packet，不在 seek 后额外调用 `avformat_flush()`。
@@ -144,7 +152,17 @@ hls.js 1.7 使用 JPEG I-frame variant，而不是 `EXT-X-IMAGE-STREAM-INF` 或�
 
 ## 关键节点注释要求
 
-关键节点必须添加**中文注释**，说明该处的业务目的、时间基单位和可能的边界条件。至少包括：
+主要功能修改和关键节点必须添加**中文注释**，说明完整处理链路中的业务目的、输入预期、失败/短路方式、资源所有权、时间基单位和边界条件。不能只在入口写一条概述后让后续关键转换、校验或消费点依赖读者自行推断。
+
+新增或修改模块时遵循：
+
+- 模块入口注释说明数据从哪里来、成功后交给谁、失败后由哪一层处理；跨 `hls_napi -> Hls -> HlsImageTrack` 的配置或任务链路必须在各层交接点分别注明职责。
+- 独立参数解析函数必须说明缺省字段是否保留默认值、接受的类型与转换范围、是否修改输出参数，以及失败时是设置 JS 异常、返回错误还是抛出 C++ 异常。
+- 数值上限、缓存容量、线程数和尺寸等配置必须解释限制来源及字段间不变量，不能只注释“检查范围”；涉及 `size_t`、FFmpeg `int` 或 JS safe integer 转换时要注明防截断/溢出的目的。
+- 主要编码、封装、缓存和并发修改必须在实际消费配置或改变状态的位置添加中文注释，解释前置校验为何足够以及该处仍需执行的最终兜底检查。
+- 注释描述当前有效设计，不记录临时调试过程；简单赋值、显然的 guard 和函数名已经完整表达的动作无需逐行注释。
+
+现有媒体关键节点至少包括：
 
 - 分片起点/终点计算，以及最后一段的结束 PTS 处理
 - `AVSEEK_FLAG_BACKWARD` 后丢弃目标 PTS 之前 packet 的逻辑
@@ -164,5 +182,6 @@ hls.js 1.7 使用 JPEG I-frame variant，而不是 `EXT-X-IMAGE-STREAM-INF` 或�
 2. 使用项目现有的 `npm run build:q` 或等价 CMake 构建，确认 C++ 源文件能够编译；若链接阶段因正在运行的 Node 进程占用 `hls.node` 失败，应记录为环境占用问题并在释放文件后重试。
 3. 针对曾出现循环的视频请求连续的 `0.ts`、`1.ts`、`2.ts`、`3.ts`，检查 `actualStartPts`、`targetStartPts`、`startDelta` 是否接近预期。
 4. 同时观察 FFmpeg 是否继续报告 `non monotonically increasing dts`、`pts < dts` 或 `Timestamps are unset`，并优先追查原始 PTS/DTS，而不是恢复全局人工修正。
-5. 图片轨道变更后使用 hls.js 1.7 parser 确认 master 被识别为 `imageCodec=mjpg`；用 `ffprobe` 检查 `init.mp4 + N.m4s` 为 320x180、`mjpg`、单个 key sample，并确认 `mdat` 是完整 JPEG。
-6. 至少连续请求两个图片分片，确认每个完整 `.m4s` 小于等于 50KB、PTS 对应各自 `start_pts`，并验证 GPU 可用和软件 fallback 两条路径不会改变 TS 输出。
+5. 图片构造配置变更后覆盖未传配置的默认路径、合法非默认配置，以及错误类型、非整数/奇数尺寸、JPEG 大于分片、缓存小于分片等拒绝路径；确认无效配置在打开媒体和创建线程前抛出 JavaScript `TypeError`。
+6. 图片轨道变更后使用 hls.js 1.7 parser 确认 master 被识别为 `imageCodec=mjpg`；用 `ffprobe` 检查 `init.mp4 + N.m4s` 的分辨率等于本次构造配置，codec 为 `mjpg`、仅含单个 key sample，并确认 `mdat` 是完整 JPEG。
+7. 至少连续请求两个图片分片，确认每个完整 `.m4s` 不超过 `imageMaxSegmentBytes`、PTS 对应各自 `start_pts`，缓存总量遵守 `imageMaxCacheBytes`，并验证 GPU 可用和软件 fallback 两条路径不会改变 TS 输出。

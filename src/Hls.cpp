@@ -444,6 +444,9 @@ Hls::Hls(
     // 否则后续 acquireCtx 会把它当作“池外 context”，使实际并发数比 pool_size 多 1。
     current_pool_size = 1;
     releaseCtx(input_ctx);
+
+    // 图片轨道必须复用已经确定的视频流、time_base 和分片快照；经 N-API 校验的 image_config
+    // 在这里与时间轴信息汇合，后续 master/init/segment/cache 都从同一份配置快照读取。
     image_track = std::make_unique<HlsImageTrack>(
         input_path,
         std::move(image_m3u8_name),

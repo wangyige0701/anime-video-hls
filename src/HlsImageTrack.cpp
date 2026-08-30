@@ -584,6 +584,8 @@ std::string HlsImageTrack::masterTag() const {
     if (segments.empty()) {
         return {};
     }
+    // master 声明必须使用配置画布尺寸；init 段和实际 JPEG 也读取同一 config，
+    // 否则播放器会按错误分辨率解释图片轨道。
     return
         "#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=200000,CODECS=\"mjpg\",RESOLUTION=" +
         std::to_string(config.output_width) + "x" + std::to_string(config.output_height) +
@@ -628,6 +630,7 @@ std::vector<uint8_t> HlsImageTrack::initSegment() {
 }
 
 std::vector<uint8_t> HlsImageTrack::buildInitSegment() {
+    // 初始化段不包含 sample，但其 MJPEG codecpar 必须写入配置尺寸，后续每个 m4s 才能与之匹配。
     std::vector<uint8_t> result = muxJpeg(
         nullptr,
         config.output_width,
@@ -888,6 +891,7 @@ std::vector<uint8_t> HlsImageTrack::generateSegment(int index, DecoderSession& s
     }
     std::vector<uint8_t> jpeg;
     try {
+        // 先限制 JPEG payload，为后续 moof/mdat box 留出空间；该上限已在 Node 构造阶段验证可传给 FFmpeg int 长度接口。
         jpeg = encodeBoundedJpeg(preview, config.max_jpeg_bytes);
     } catch (...) {
         av_frame_free(&preview);
@@ -919,6 +923,7 @@ std::vector<uint8_t> HlsImageTrack::generateSegment(int index, DecoderSession& s
         sample_duration,
         false
     );
+    // JPEG 合格不代表完整 fMP4 合格，封装后必须再按 max_segment_bytes 做最终硬检查。
     if (result.empty() || result.size() > config.max_segment_bytes) {
         throw std::runtime_error(
             "Image MP4 exceeds the configured segment byte limit for segment " + std::to_string(index) +
@@ -936,6 +941,8 @@ std::vector<uint8_t> HlsImageTrack::generateSegment(int index, DecoderSession& s
 
 void HlsImageTrack::insertCache(int index, std::vector<uint8_t> data) {
     // 缓存完整 m4s 而非解码帧，并按总字节数限制内存；调用方已持有 cache_mutex。
+    // Node 构造校验保证 max_cache_bytes >= max_segment_bytes，因此单个合法分片一定可进入空缓存；
+    // 使用减法比较而不是 cache_bytes + data.size()，避免容量接近 size_t 上限时发生加法溢出。
     while (!lru.empty() && data.size() > config.max_cache_bytes - cache_bytes) {
         int evicted_index = lru.front();
         lru.pop_front();

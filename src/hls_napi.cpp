@@ -51,6 +51,8 @@ HlsNapi::HlsNapi(const Napi::CallbackInfo& info) : Napi::ObjectWrap<HlsNapi>(inf
     }
 
     Napi::Env env = info.Env();
+    // 先构造带兼容默认值的原生配置，再由独立解析模块覆盖 JS 明确提供的字段。
+    // parse 返回 false 时已经设置 JS TypeError，此处必须停止，避免创建部分配置的 Hls 实例。
     HlsNapiConstructorOptions options(env);
     Napi::Value options_value = info.Length() >= 2 ? info[1] : env.Undefined();
     if (!parseHlsConstructorOptions(env, options_value, options)) {
@@ -92,6 +94,8 @@ HlsNapi::HlsNapi(const Napi::CallbackInfo& info) : Napi::ObjectWrap<HlsNapi>(inf
         };
     }
 
+    // 参数校验至此已经全部完成。Hls 负责把 image 配置继续传给 HlsImageTrack，
+    // imageMaxConcurrency 则留在 N-API 层，用于首次 image(index) 时创建专用线程池。
     hls = std::make_shared<Hls>(
         info[0].As<Napi::String>().Utf8Value(),
         options.segment_min_duration,

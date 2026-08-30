@@ -65,6 +65,7 @@ public:
     // 由 N-API 层决定如何把它转发给 Node，不让 Hls 直接依赖 JS 类型。
     using LogCallback = std::function<void(const std::string& level, const std::string& message)>;
 
+    // image_config 由 N-API 层完成校验；Hls 只在视频分片边界确定后将其透传给图片轨道。
     explicit Hls(
         const std::string& input_path,
         int segment_duration = 4,
