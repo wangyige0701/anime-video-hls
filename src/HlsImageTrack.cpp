@@ -142,6 +142,8 @@ struct OutputContext {
     uint8_t* buffer = nullptr;
 
     ~OutputContext() {
+        // 动态 AVIO buffer 可能在任意异常点仍挂在 format 上；统一在 RAII 析构中关闭并释放。
+        // finishDynamicBuffer() 成功接管后会把两个指针清空，因此这里不会重复释放。
         if (format) {
             if (format->pb) {
                 avio_close_dyn_buf(format->pb, &buffer);
@@ -174,6 +176,8 @@ AVFormatContext* createImageMuxer(int width, int height, AVRational time_base) {
     stream->codecpar->width = width;
     stream->codecpar->height = height;
     stream->codecpar->color_range = AVCOL_RANGE_JPEG;
+
+    // 图片轨道固定使用 90kHz 时间基，便于与 HLS 视频时间轴和 fMP4 sample duration 精确换算。
     return output;
 }
 
@@ -205,6 +209,8 @@ std::vector<uint8_t> muxJpeg(
     }
 
     AVDictionary* options = nullptr;
+    // 同一封装函数同时生成 init 和 media：empty_moov 产生独立初始化信息，frag_custom
+    // 让单个 JPEG packet 立即形成一个 fragment，最终再按顶层 box 拆成 init 或 moof+mdat。
     av_dict_set(&options, "movflags", "empty_moov+default_base_moof+frag_custom+skip_trailer", 0);
     ret = avformat_write_header(output.format, &options);
     av_dict_free(&options);
@@ -213,6 +219,7 @@ std::vector<uint8_t> muxJpeg(
     }
 
     if (jpeg) {
+        // 每个图片分片严格只写一个 JPEG key sample；静态图片没有重排，PTS 与 DTS 相同。
         AVPacket packet{};
         ret = av_new_packet(&packet, static_cast<int>(jpeg->size()));
         if (ret < 0) {
@@ -243,6 +250,8 @@ std::vector<uint8_t> muxJpeg(
     }
 
     Mp4Parts parts = splitMp4(finishDynamicBuffer(output));
+    // FFmpeg 生成的 VisualSampleEntry fourcc 与 hls.js 约定不一致，只修补 init 中的标识；
+    // media 保持标准 moof/mdat，mdat payload 就是完整 JPEG 字节。
     if (return_init && !patchMjpgSampleEntry(parts.init, 0, parts.init.size())) {
         throw std::runtime_error("Failed to mark image MP4 sample entry as mjpg");
     }
@@ -255,6 +264,8 @@ struct FrameOwner {
 };
 
 AVFrame* scaleHardwareFrame(AVFrame* input, AVHWDeviceType device_type, int width, int height) {
+    // 仅 CUDA/QSV 有当前实现验证过的硬件缩放链；其他后端返回 nullptr，
+    // 由调用方下载原始硬件帧并使用 swscale，保证硬件能力不足时仍可生成图片。
     const char* scale_filter = nullptr;
     if (device_type == AV_HWDEVICE_TYPE_CUDA) {
         scale_filter = "scale_cuda";
@@ -331,6 +342,7 @@ AVFrame* scaleHardwareFrame(AVFrame* input, AVHWDeviceType device_type, int widt
 
     {
         std::ostringstream description;
+        // 在设备上先缩到预览尺寸，再下载 NV12 小帧到 CPU，避免传输完整分辨率画面。
         description << scale_filter << "=w=" << width << ":h=" << height
                     << ":format=nv12,hwdownload,format=nv12";
         if (avfilter_graph_parse_ptr(graph, description.str().c_str(), &inputs, &outputs, nullptr) < 0 ||
@@ -361,6 +373,8 @@ AVFrame* createPreviewFrame(AVFrame* decoded, AVHWDeviceType device_type, int ou
         output_width / static_cast<double>(decoded->width),
         output_height / static_cast<double>(decoded->height)
     );
+
+    // YUV420 的宽高和摆放偏移必须为偶数；等比缩放后在固定 320x180 画布中居中补边。
     int fitted_width = std::max(2, static_cast<int>(decoded->width * scale) & ~1);
     int fitted_height = std::max(2, static_cast<int>(decoded->height * scale) & ~1);
 
@@ -401,6 +415,7 @@ AVFrame* createPreviewFrame(AVFrame* decoded, AVHWDeviceType device_type, int ou
         return nullptr;
     }
 
+    // Y=0、U/V=128 表示黑色，先清空整张画布，再只把缩放结果写入居中区域。
     for (int y = 0; y < output_height; ++y) {
         std::memset(output->data[0] + y * output->linesize[0], 0, output_width);
     }
@@ -472,6 +487,9 @@ std::vector<uint8_t> encodeJpegAtQuality(AVFrame* frame, int quality) {
     context->time_base = AVRational{1, 90000};
     context->color_range = AVCOL_RANGE_JPEG;
     context->flags |= AV_CODEC_FLAG_QSCALE;
+
+    // FFmpeg MJPEG 的量化参数越小质量越高、体积通常越大；这里直接控制 qscale，
+    // 使上层可以在不反复改变分辨率的前提下搜索满足字节上限的最高质量结果。
     context->global_quality = quality * FF_QP2LAMBDA;
     frame->quality = context->global_quality;
     frame->pts = 0;
@@ -507,6 +525,9 @@ std::vector<uint8_t> encodeBoundedJpeg(AVFrame* frame, size_t max_bytes) {
     std::vector<uint8_t> best;
     int low = 2;
     int high = 31;
+
+    // JPEG 大小随 qscale 总体单调下降，二分查找最小的可用 qscale，即限额内质量最高的候选。
+    // 若最低质量仍超限则返回空，由调用方转换为明确的 50KB 错误。
     while (low <= high) {
         int quality = low + (high - low) / 2;
         std::vector<uint8_t> candidate = encodeJpegAtQuality(frame, quality);
@@ -523,6 +544,7 @@ std::vector<uint8_t> encodeBoundedJpeg(AVFrame* frame, size_t max_bytes) {
 } // namespace
 
 struct HlsImageTrack::DecoderSession {
+    // 图片会话完整拥有输入和解码器，不借用 TS remux context；同一会话一次只服务一个任务。
     AVFormatContext* input = nullptr;
     AVCodecContext* decoder = nullptr;
     AVBufferRef* hardware_device = nullptr;
@@ -530,6 +552,7 @@ struct HlsImageTrack::DecoderSession {
     AVPixelFormat hardware_pixel_format = AV_PIX_FMT_NONE;
 
     ~DecoderSession() {
+        // decoder 持有 hw_device_ctx 的引用，先释放 decoder 再释放会话保存的设备引用。
         avcodec_free_context(&decoder);
         av_buffer_unref(&hardware_device);
         avformat_close_input(&input);
@@ -582,6 +605,8 @@ std::vector<uint8_t> HlsImageTrack::playlist() const {
            << "#EXT-X-PLAYLIST-TYPE:VOD\n"
            << "#EXT-X-I-FRAMES-ONLY\n"
            << "#EXT-X-MAP:URI=\"" << m3u8_name << "_init.mp4\"\n";
+
+    // 图片 playlist 与 media playlist 逐项复用相同 index/duration，确保播放器按视频分片定位预览图。
     for (const HlsSegment& segment : segments) {
         stream << "#EXTINF:" << formatDuration(segment.duration) << ",\n"
                << segment.index << ".m4s\n";
@@ -592,6 +617,7 @@ std::vector<uint8_t> HlsImageTrack::playlist() const {
 }
 
 std::vector<uint8_t> HlsImageTrack::initSegment() {
+    // 初始化段不包含 JPEG sample，首次请求生成后按值返回缓存；不会触发图片解码会话。
     std::lock_guard<std::mutex> lock(init_mutex);
     if (init_segment_cache.empty()) {
         init_segment_cache = buildInitSegment();
@@ -615,6 +641,7 @@ std::vector<uint8_t> HlsImageTrack::buildInitSegment() {
 }
 
 std::unique_ptr<HlsImageTrack::DecoderSession> HlsImageTrack::createDecoderSession() {
+    // 每个图片线程独立打开输入，避免 seek/读取状态与 TS remux 或其他图片任务相互干扰。
     auto session = std::make_unique<DecoderSession>();
     int ret = avformat_open_input(&session->input, input_path.c_str(), nullptr, nullptr);
     if (ret < 0) {
@@ -635,6 +662,7 @@ std::unique_ptr<HlsImageTrack::DecoderSession> HlsImageTrack::createDecoderSessi
     }
 
 #ifdef _WIN32
+    // 按平台运行时能力依次尝试硬件后端；候选设备或解码器初始化失败只跳过该后端。
     const std::array<AVHWDeviceType, 3> candidates = {
         AV_HWDEVICE_TYPE_QSV,
         AV_HWDEVICE_TYPE_CUDA,
@@ -672,6 +700,9 @@ std::unique_ptr<HlsImageTrack::DecoderSession> HlsImageTrack::createDecoderSessi
         }
         session->hardware_pixel_format = selected->pix_fmt;
         decoder->opaque = &session->hardware_pixel_format;
+
+        // FFmpeg 可能同时提供软硬件像素格式；get_format 优先选择当前设备对应格式，
+        // 若实际流不支持则退回 FFmpeg 提供的首选格式，让该 decoder 仍有机会打开。
         decoder->get_format = [](AVCodecContext* context, const AVPixelFormat* formats) {
             AVPixelFormat wanted = *static_cast<AVPixelFormat*>(context->opaque);
             for (const AVPixelFormat* current = formats; *current != AV_PIX_FMT_NONE; ++current) {
@@ -693,6 +724,7 @@ std::unique_ptr<HlsImageTrack::DecoderSession> HlsImageTrack::createDecoderSessi
         av_buffer_unref(&device);
     }
 
+    // 所有硬件候选失败后重新创建纯软件 decoder；图片功能不能因 GPU 环境差异而不可用。
     session->hardware_pixel_format = AV_PIX_FMT_NONE;
     session->decoder = avcodec_alloc_context3(codec);
     if (!session->decoder ||
@@ -707,6 +739,7 @@ std::unique_ptr<HlsImageTrack::DecoderSession> HlsImageTrack::createDecoderSessi
 std::unique_ptr<HlsImageTrack::DecoderSession> HlsImageTrack::acquireDecoderSession() {
     std::lock_guard<std::mutex> lock(decoder_mutex);
     if (decoder_pool.empty()) {
+        // 会话按真实并发懒创建，playlist/init 请求不会提前打开额外 demuxer 或硬件设备。
         return createDecoderSession();
     }
     std::unique_ptr<DecoderSession> session = std::move(decoder_pool.back());
@@ -729,11 +762,14 @@ std::vector<uint8_t> HlsImageTrack::segment(int index) {
 
     {
         std::unique_lock<std::mutex> lock(cache_mutex);
+
+        // 相同 index 只允许一个生成者；等待者被唤醒后必须重新查缓存，避免重复解码同一关键帧。
         while (generating.count(index)) {
             cache_cv.wait(lock);
         }
         auto cached = cache.find(index);
         if (cached != cache.end()) {
+            // splice 只移动链表节点，不复制 m4s；链尾始终表示最近使用。
             lru.splice(lru.end(), lru, cached->second.lru_position);
             return cached->second.data;
         }
@@ -747,6 +783,7 @@ std::vector<uint8_t> HlsImageTrack::segment(int index) {
         result = generateSegment(index, *session);
         releaseDecoderSession(std::move(session));
     } catch (...) {
+        // 失败也必须归还会话、清除 generating 并唤醒等待者，否则同 index 请求会永久阻塞。
         releaseDecoderSession(std::move(session));
         {
             std::lock_guard<std::mutex> lock(cache_mutex);
@@ -769,6 +806,9 @@ std::vector<uint8_t> HlsImageTrack::segment(int index) {
 
 std::vector<uint8_t> HlsImageTrack::generateSegment(int index, DecoderSession& session) {
     const HlsSegment& segment = segments[index];
+
+    // start_pts/end_pts 均为视频流 time_base 下的整数 PTS。BACKWARD seek 可能落到更早关键帧，
+    // 因此 seek 后只 flush decoder，并在读包循环中继续丢弃 start_pts 之前的数据。
     int ret = avformat_seek_file(
         session.input,
         video_stream_index,
@@ -789,6 +829,7 @@ std::vector<uint8_t> HlsImageTrack::generateSegment(int index, DecoderSession& s
 
     auto receivePreview = [&]() {
         while (avcodec_receive_frame(session.decoder, decoded.frame) >= 0) {
+            // best_effort_timestamp 统一处理解码重排后的帧时间；早于目标的帧不能成为当前段预览。
             int64_t frame_pts = decoded.frame->best_effort_timestamp;
             if (frame_pts == AV_NOPTS_VALUE || frame_pts >= segment.start_pts) {
                 preview = createPreviewFrame(
@@ -856,6 +897,9 @@ std::vector<uint8_t> HlsImageTrack::generateSegment(int index, DecoderSession& s
     }
 
     int64_t relative_pts = segment.start_pts - segments.front().start_pts;
+
+    // sample PTS/duration 直接从整数视频 PTS 转到 90kHz，不经过 double duration，
+    // 保持图片轨道与视频分片边界精确一致，并让首个图片 sample 从轨道时间 0 开始。
     int64_t sample_pts = av_rescale_q(relative_pts, video_time_base, AVRational{1, 90000});
     int64_t sample_duration = av_rescale_q(
         segment.end_pts - segment.start_pts,
@@ -886,6 +930,7 @@ std::vector<uint8_t> HlsImageTrack::generateSegment(int index, DecoderSession& s
 }
 
 void HlsImageTrack::insertCache(int index, std::vector<uint8_t> data) {
+    // 缓存完整 m4s 而非解码帧，并按总字节数限制内存；调用方已持有 cache_mutex。
     while (!lru.empty() && cache_bytes + data.size() > max_cache_bytes) {
         int evicted_index = lru.front();
         lru.pop_front();
