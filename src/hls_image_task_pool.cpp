@@ -8,10 +8,10 @@
 
 namespace {
 
-struct ImageResult {
-    std::vector<uint8_t> data;
-    std::string error;
-};
+    struct ImageResult {
+        std::vector<uint8_t> data;
+        std::string error;
+    };
 
 }
 
@@ -125,20 +125,21 @@ void HlsImageTaskPool::run() {
         }
 
         auto deferred = task->deferred;
+        auto complete = [deferred](Napi::Env env, Napi::Function, ImageResult* value) {
+            if (!value->error.empty()) {
+                deferred.Reject(Napi::Error::New(env, value->error).Value());
+            } else {
+                deferred.Resolve(Napi::Buffer<uint8_t>::Copy(
+                    env,
+                    value->data.data(),
+                    value->data.size()
+                ));
+            }
+            delete value;
+            };
         napi_status status = task->completion.NonBlockingCall(
             result,
-            [deferred](Napi::Env env, Napi::Function, ImageResult* value) {
-                if (!value->error.empty()) {
-                    deferred.Reject(Napi::Error::New(env, value->error).Value());
-                } else {
-                    deferred.Resolve(Napi::Buffer<uint8_t>::Copy(
-                        env,
-                        value->data.data(),
-                        value->data.size()
-                    ));
-                }
-                delete value;
-            }
+            complete
         );
         task->completion.Release();
         if (status != napi_ok) {

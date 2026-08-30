@@ -63,7 +63,7 @@ public:
     // 由 N-API 层决定如何把它转发给 Node，不让 Hls 直接依赖 JS 类型。
     using LogCallback = std::function<void(const std::string& level, const std::string& message)>;
 
-    Hls(
+    explicit Hls(
         const std::string& input_path,
         int segment_duration = 4,
         std::string media_m3u8_name = "media",
