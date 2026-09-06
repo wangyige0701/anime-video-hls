@@ -511,9 +511,9 @@ std::vector<uint8_t> Hls::master() {
 
         return std::any_of(targets.begin(), targets.end(),
             [&](const std::string& t) {
-            return s.find(t) != std::string::npos;
+                return s.find(t) != std::string::npos;
         });
-    };
+        };
 
     std::ostringstream oss;
     oss << "#EXTM3U\n";
@@ -532,8 +532,15 @@ std::vector<uint8_t> Hls::master() {
         }
     }
 
+    std::vector<int> indices;
+    indices.reserve(subtitle_tracks.size());
+    for (const auto& [stream_index, _] : subtitle_tracks) {
+        indices.push_back(stream_index);
+    }
+    std::sort(indices.begin(), indices.end());
     // 字幕轨道
-    for (auto& [stream_index, track] : subtitle_tracks) {
+    for (int stream_index : indices) {
+        const auto& track = subtitle_tracks[stream_index];
         oss << "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"" << track.name << "\",LANGUAGE=\"" << track.language << "\","
             << "URI=\"" << stream_index << "/" << subtitle_m3u8_name << ".m3u8\"";
         if ((auto_select_lang.empty() && is_first) || (track.language == auto_select_lang && !is_setting)) {
@@ -599,7 +606,7 @@ std::vector<uint8_t> Hls::ts(int index) {
         std::lock_guard<std::mutex> lock(ctx_pool_mutex);
         active_ts_count--;
         active_ts_cv.notify_all();
-    };
+        };
 
     try {
         std::vector<uint8_t> result = generateSegment(index);
