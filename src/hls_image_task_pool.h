@@ -27,13 +27,18 @@ public:
 
     // 停止接收新任务并唤醒线程；已入队任务仍会处理完，析构函数再 join 所有线程。
     void stop();
+    // JS 主线程登记结果交付等待；销毁调用方先 stop()，此 Promise 不表示线程已 join。
+    Napi::Promise waitForIdle(Napi::Env env);
 
 private:
     struct Task;
+    struct IdleState;
 
     // 调用方必须持有 mutex。线程数按“运行中 + 排队中”的实际需求增长，且不超过 max_threads。
     void ensureThreads();
     void run();
+    // 仅由 JS 完成回调调用，扣减待交付数量并在归零时 resolve 全部空闲等待者。
+    static void taskFinished(const std::shared_ptr<IdleState>& state, Napi::Env env);
 
     int max_threads;
     bool stopping = false;
@@ -44,4 +49,6 @@ private:
     std::condition_variable condition;
     std::deque<std::unique_ptr<Task>> tasks;
     std::vector<std::thread> threads;
+    // 与完成回调共享生命周期；JS 交付可能晚于后台 Task 或池对象销毁。
+    std::shared_ptr<IdleState> idle_state;
 };

@@ -44,6 +44,7 @@ public:
 
     // masterTag/playlist 只生成文本，不触发解码或创建图片工作线程。
     std::string masterTag() const;
+    // 基于固定分片快照懒生成并缓存文本，线程安全地返回副本；无视频分片时返回空数据。
     std::vector<uint8_t> playlist() const;
 
     // initSegment 线程安全地懒生成独立 fMP4 初始化段；segment 按分片索引懒生成媒体段。
@@ -89,6 +90,9 @@ private:
     // 初始化段与输入无关且内容固定，仅生成一次；互斥锁避免首次并发请求重复封装。
     std::mutex init_mutex;
     std::vector<uint8_t> init_segment_cache;
+    // playlist() 对外逻辑只读，mutable 仅允许填充文本缓存；独立锁保护首轮生成及后续读取。
+    mutable std::mutex playlist_mutex;
+    mutable std::vector<uint8_t> playlist_cache;
 
     // generating 实现相同 index 的 single-flight；等待者在生成完成后从 cache 读取同一结果。
     std::mutex cache_mutex;

@@ -28,17 +28,30 @@ namespace {
 
 }
 
+// 空闲状态独立于线程池对象，由池、任务和 JS 完成回调共享，避免池析构后回调访问悬空的 this。
+// pending 覆盖排队、执行和已投递但尚未交付的任务；它与仅统计后台执行的 active_tasks 不是同一口径。
+// mutex 保护计数和等待列表；列表中的 Deferred 仅在 JS 主线程创建、登记和 resolve。
+struct HlsImageTaskPool::IdleState {
+    std::mutex mutex;
+    std::size_t pending = 0;
+    std::vector<Napi::Promise::Deferred> waiters;
+};
+
 struct HlsImageTaskPool::Task {
+    // 接收 JS 提交入口创建的 Promise/TSFN 和已校验索引；共享 Hls 让 destroy() 后任务仍可生成图片。
+    // Task 本身由队列/worker 独占，idle_state 还会被完成回调捕获，不依赖 Task 留到 JS 交付时才销毁。
     Task(
         std::shared_ptr<Hls> hls,
         int index,
         Napi::Promise::Deferred deferred,
-        Napi::ThreadSafeFunction completion
+        Napi::ThreadSafeFunction completion,
+        std::shared_ptr<IdleState> idle_state
     ) :
         hls(std::move(hls)),
         index(index),
         deferred(deferred),
-        completion(completion) {}
+        completion(completion),
+        idle_state(std::move(idle_state)) {}
 
     std::shared_ptr<Hls> hls;
     int index;
@@ -46,10 +59,13 @@ struct HlsImageTaskPool::Task {
 
     // 每个任务独占一个 TSFN，用于在图片线程完成后 resolve/reject 对应的 Promise。
     Napi::ThreadSafeFunction completion;
+    std::shared_ptr<IdleState> idle_state;
 };
 
+// N-API 已检查实例线程上限；此处仅保留至少一个线程的原生兜底，并创建空闲计数状态。
+// 构造不创建 std::thread 或 decoder，首次 submit() 才按队列需求启动工作线程。
 HlsImageTaskPool::HlsImageTaskPool(int max_threads)
-    : max_threads(std::max(1, max_threads)) {}
+    : max_threads(std::max(1, max_threads)), idle_state(std::make_shared<IdleState>()) {}
 
 HlsImageTaskPool::~HlsImageTaskPool() {
     // stop() 只改变队列状态；std::thread::join() 阻塞等待对应 worker 退出，保证对象成员在线程
@@ -76,6 +92,40 @@ void HlsImageTaskPool::stop() {
     condition.notify_all();
 }
 
+// 仅在 JS 主线程调用；空闲时立即 resolve，否则登记等待者，由最后一次结果交付统一唤醒。
+// 本函数不停止接单也不阻塞线程；销毁方须先 stop()，才能把空闲通知解释为已接收任务的排空结果。
+Napi::Promise HlsImageTaskPool::waitForIdle(Napi::Env env) {
+    Napi::Promise::Deferred deferred = Napi::Promise::Deferred::New(env);
+    std::lock_guard<std::mutex> lock(idle_state->mutex);
+    if (idle_state->pending == 0) {
+        deferred.Resolve(env.Undefined());
+    } else {
+        idle_state->waiters.push_back(deferred);
+    }
+    return deferred.Promise();
+}
+
+// 每个完成回调在 JS 线程交付图片结果后调用一次；生成失败但已 reject 的任务同样算完成。
+// 只依赖共享状态而非池对象，保证后台 Task 已销毁或线程池已析构时仍可通知等待者。
+void HlsImageTaskPool::taskFinished(const std::shared_ptr<IdleState>& state, Napi::Env env) {
+    std::vector<Napi::Promise::Deferred> waiters;
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (state->pending > 0) {
+            --state->pending;
+        }
+        if (state->pending == 0) {
+            waiters.swap(state->waiters);
+        }
+    }
+    // 锁内取走整批等待者，锁外操作 JS Promise；避免把 N-API 调用放进状态互斥区。
+    for (auto& waiter : waiters) {
+        waiter.Resolve(env.Undefined());
+    }
+}
+
+// JS 主线程把已校验索引和 Hls 共享引用交给专用图片池，返回本次结果的 Promise，不占用 TS Worker。
+// stopping 时直接 reject 且不计入 pending；接单后由原生线程生成，再通过 TSFN 回到 JS 交付。
 Napi::Promise HlsImageTaskPool::submit(Napi::Env env, std::shared_ptr<Hls> hls, int index) {
     Napi::Promise::Deferred deferred = Napi::Promise::Deferred::New(env);
 
@@ -105,11 +155,18 @@ Napi::Promise HlsImageTaskPool::submit(Napi::Env env, std::shared_ptr<Hls> hls, 
             deferred.Reject(Napi::Error::New(env, "Image task pool is stopping").Value());
             return deferred.Promise();
         }
+        {
+            // 外层队列锁确保 worker 尚未取走任务；先登记待交付数量，避免后台生成完成后才补记。
+            // pending 不在 worker 退出计算阶段时扣减，而是在 JS 完成回调中扣减，覆盖跨线程投递间隙。
+            std::lock_guard<std::mutex> idle_lock(idle_state->mutex);
+            ++idle_state->pending;
+        }
         tasks.push_back(std::make_unique<Task>(
             std::move(hls),
             index,
             deferred,
-            completion
+            completion,
+            idle_state
         ));
 
         // 在持锁状态下同时观察 active_tasks 和 tasks，避免并发提交时超出实例线程上限。
@@ -138,6 +195,8 @@ void HlsImageTaskPool::ensureThreads() {
     }
 }
 
+// 专用原生线程消费队列，生成失败先转成错误文本；后台仅操作原生数据和 TSFN，不能直接操作 JS 值。
+// stop() 后仍排空已接收任务；active_tasks 用于线程扩容，结果交付状态由独立 pending 计数跟踪。
 void HlsImageTaskPool::run() {
     while (true) {
         std::unique_ptr<Task> task;
@@ -175,22 +234,32 @@ void HlsImageTaskPool::run() {
             result->error = "Unknown image generation error";
         }
 
+        // JS 回调可能晚于 Task 销毁执行，按值捕获 Deferred 和共享空闲状态，不捕获 Task 或池的 this。
         auto deferred = task->deferred;
-        auto complete = [deferred](Napi::Env env, Napi::Function, ImageResult* value) {
-            if (!value->error.empty()) {
-                deferred.Reject(Napi::Error::New(env, value->error).Value());
-            } else {
-                deferred.Resolve(Napi::Buffer<uint8_t>::Copy(
-                    env,
-                    value->data.data(),
-                    value->data.size()
-                ));
+        auto idle_state = task->idle_state;
+        auto complete = [deferred, idle_state](Napi::Env env, Napi::Function, ImageResult* value) {
+            try {
+                if (!value->error.empty()) {
+                    deferred.Reject(Napi::Error::New(env, value->error).Value());
+                } else {
+                    deferred.Resolve(Napi::Buffer<uint8_t>::Copy(
+                        env,
+                        value->data.data(),
+                        value->data.size()
+                    ));
+                }
+            } catch (...) {
+                // 生成成功不代表 Buffer 分配/Promise 交付成功；此处尝试把交付异常转为本次请求的 reject。
+                deferred.Reject(Napi::Error::New(env, "Failed to deliver image result").Value());
             }
+            // 先 resolve/reject 图片 Promise 再标记完成，避免 destroy() 在结果尚未交给 JS 时提前结束。
+            HlsImageTaskPool::taskFinished(idle_state, env);
             delete value;
-            };
+        };
 
         // NonBlockingCall 成功后由主线程回调释放 result；调用失败时仍由当前线程回收，
         // 两条路径互斥，避免跨线程结果对象泄漏或重复释放。
+        // 只有投递成功并执行 complete 才会减少 pending；当前失败分支只回收原生结果，不操作 JS 等待者。
         napi_status status = task->completion.NonBlockingCall(
             result,
             complete

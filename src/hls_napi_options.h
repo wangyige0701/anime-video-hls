@@ -32,10 +32,12 @@ bool parseHlsConstructorOptions(
     HlsNapiConstructorOptions& result
 );
 
-// 读取 configure() 中不可缺省的正整数配置，复用与构造参数相同的数值转换边界和错误格式。
+// 读取 configure() 中不可缺省的有限正整数，先检查 int 范围，再检查 maximum（默认 64）的产品上限。
+// 成功才可消费 result；失败设置 JS TypeError 并返回 false，不保证恢复已覆盖的 result。
 bool readRequiredPositiveIntegerOption(
     Napi::Env env,
     const Napi::Object& options,
     const char* name,
-    int& result
+    int& result,
+    int maximum = 64
 );

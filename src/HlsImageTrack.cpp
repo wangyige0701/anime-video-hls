@@ -592,10 +592,18 @@ std::string HlsImageTrack::masterTag() const {
         ",URI=\"" + m3u8_name + ".m3u8\"\n";
 }
 
+// Hls::image_m3u8() 转发到此处，按构造时固定的视频分片/配置快照生成图片 VOD playlist。
+// 没有分片时返回空数据；非空文本首次生成后缓存，后续仅复制，不打开媒体或创建 decoder/图片线程。
 std::vector<uint8_t> HlsImageTrack::playlist() const {
+    // 生成与读取使用同一把锁，避免首次并发请求重复拼接或读到尚未构造完整的缓存。
+    std::lock_guard<std::mutex> lock(playlist_mutex);
+    if (!playlist_cache.empty()) {
+        return playlist_cache;
+    }
     if (segments.empty()) {
         return {};
     }
+    // duration 已由视频整数 PTS 边界计算，单位为秒；这里只向上取整输出 TARGETDURATION，不反推 PTS。
     int target_duration = 1;
     for (const HlsSegment& segment : segments) {
         target_duration = std::max(target_duration, static_cast<int>(std::ceil(segment.duration)));
@@ -617,7 +625,9 @@ std::vector<uint8_t> HlsImageTrack::playlist() const {
     }
     stream << "#EXT-X-ENDLIST\n";
     std::string text = stream.str();
-    return std::vector<uint8_t>(text.begin(), text.end());
+    // 整份文本拼接完成后才发布缓存；轨道快照不再变化，无需失效策略，按值返回也不暴露内部可变存储。
+    playlist_cache.assign(text.begin(), text.end());
+    return playlist_cache;
 }
 
 std::vector<uint8_t> HlsImageTrack::initSegment() {

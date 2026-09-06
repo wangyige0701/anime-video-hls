@@ -90,6 +90,9 @@ namespace {
 
 }
 
+// 接收 N-API 已校验的配置，同步探测媒体、解析字幕并以视频 time_base 下的整数 KEY PTS 确定分片。
+// 时间轴确定后才把分片/配置快照交给图片轨道；这里只准备元数据，不创建图片解码线程。
+// 图片轨道创建阶段若失败，须清理已入池的原始 FFmpeg context，再把异常交还构造调用方。
 Hls::Hls(
     const std::string& input_path,
     int segment_duration,
@@ -447,21 +450,37 @@ Hls::Hls(
 
     // 图片轨道必须复用已经确定的视频流、time_base 和分片快照；经 N-API 校验的 image_config
     // 在这里与时间轴信息汇合，后续 master/init/segment/cache 都从同一份配置快照读取。
-    image_track = std::make_unique<HlsImageTrack>(
-        input_path,
-        std::move(image_m3u8_name),
-        video_stream_index,
-        video_time_base,
-        segments,
-        image_config,
-        &Hls::imageLog,
-        this
-    );
-    log(
-        "info",
-        "HLS prepared: segments=" + std::to_string(segments.size()) +
-            ", subtitleTracks=" + std::to_string(subtitle_tracks.size())
-    );
+    try {
+        image_track = std::make_unique<HlsImageTrack>(
+            input_path,
+            std::move(image_m3u8_name),
+            video_stream_index,
+            video_time_base,
+            segments,
+            image_config,
+            &Hls::imageLog,
+            this
+        );
+        log(
+            "info",
+            "HLS prepared: segments=" + std::to_string(segments.size()) +
+                ", subtitleTracks=" + std::to_string(subtitle_tracks.size())
+        );
+    } catch (...) {
+        // 图片轨道创建或后续准备完成日志抛异常时，Hls 构造未完成，不会执行 Hls 自身析构函数。
+        // context 已由 releaseCtx 接管到池中，故在锁内标记关闭并转移指针所有权，锁外逐个释放。
+        std::vector<AVFormatContext*> failed_pool;
+        {
+            std::lock_guard<std::mutex> lock(ctx_pool_mutex);
+            shutting_down = true;
+            failed_pool.swap(ctx_pool);
+            current_pool_size = 0;
+        }
+        for (AVFormatContext* ctx : failed_pool) {
+            avformat_close_input(&ctx);
+        }
+        throw;
+    }
 }
 
 Hls::~Hls() {
@@ -652,6 +671,8 @@ std::vector<uint8_t> Hls::image(int index) {
     return image_track ? image_track->segment(index) : std::vector<uint8_t>{};
 }
 
+// 按既有分片索引从独占借用的输入 context 生成内存 TS，不解码或重编码主视频/音频。
+// start_pts/end_pts 的单位始终是视频 time_base；输出时间基转换不参与分片边界计算。
 std::vector<uint8_t> Hls::generateSegment(int index) {
     std::vector<uint8_t> segment_data;
 
@@ -888,7 +909,9 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
             continue;
         }
 
-        // 将数据包时间戳转换为输出流时间基，但不重写 PTS/DTS 数值。
+        // packet 的 PTS/DTS 从所属输入流 time_base 转到输出流 time_base；不是统一按视频 time_base 解释音频。
+        // 仅换算计时单位，保留输入时间戳关系和缺失标记；不能为满足 DTS <= PTS 而人为重排或抬高时间戳。
+        // B-frame 的显示/解码顺序可能不同；遇到 muxer 报错应追查原始时间戳，而不是在此全局修正。
         av_packet_rescale_ts(&pkt, in_stream->time_base, out_stream->time_base);
 
         pkt.stream_index = stream_map[in_index];

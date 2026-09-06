@@ -18,6 +18,25 @@ struct LogMessage {
     std::string message;
 };
 
+// 在 JS 主线程读取必填索引，只接受 0..INT_MAX 的有限整数；不使用 Int32Value 隐式截断或回绕。
+// 成功才修改 result；失败设置 JS TypeError 并返回 false，调用方必须在创建 Worker/读取字幕前短路。
+// 此处只校验数值形态，不判断媒体是否存在对应分片或字幕流，实际范围由 Hls 查询处理。
+bool readNonNegativeIndex(const Napi::CallbackInfo& info, size_t position, int& result, const char* message) {
+    Napi::Env env = info.Env();
+    if (info.Length() <= position || !info[position].IsNumber()) {
+        Napi::TypeError::New(env, message).ThrowAsJavaScriptException();
+        return false;
+    }
+    const double value = info[position].As<Napi::Number>().DoubleValue();
+    if (!std::isfinite(value) || std::floor(value) != value || value < 0 ||
+        value > std::numeric_limits<int>::max()) {
+        Napi::TypeError::New(env, "Index must be a non-negative integer").ThrowAsJavaScriptException();
+        return false;
+    }
+    result = static_cast<int>(value);
+    return true;
+}
+
 }
 
 Napi::Object HlsNapi::Init(Napi::Env env, Napi::Object exports) {
@@ -110,7 +129,12 @@ HlsNapi::HlsNapi(const Napi::CallbackInfo& info) : Napi::ObjectWrap<HlsNapi>(inf
     image_max_concurrency = options.image_max_concurrency;
 }
 
+// JS 包装对象回收时先停止图片池接收任务，再释放本实例的 Hls 和日志桥引用。
+// 已提交任务仍持有共享资源；图片池成员随后析构并 join 线程，此入口不能像 destroy() 一样返回等待 Promise。
 HlsNapi::~HlsNapi() {
+    if (image_task_pool) {
+        image_task_pool->stop();
+    }
     hls.reset();
     if (log_tsfn) {
         // Release 告诉 Node 这个线程安全回调不再被原生侧持有，允许事件循环后续清理资源。
@@ -149,18 +173,18 @@ Napi::Value HlsNapi::media_m3u8(const Napi::CallbackInfo& info) {
     return Napi::Buffer<uint8_t>::Copy(env, buffer.data(), buffer.size());
 }
 
+// TS 请求先验证实例和非负整数索引，再交给原有全局调度器；参数错误不会创建或排队 Worker。
+// 成功提交后返回异步 Buffer Promise，任务完成回调负责释放 TS 槽位并通知 destroy() 的等待者。
 Napi::Value HlsNapi::ts(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     if (!ensureHls(env)) {
         return env.Null();
     }
 
-    if (info.Length() < 1 || !info[0].IsNumber()) {
-        Napi::TypeError::New(env, "Expected a number for segment index").ThrowAsJavaScriptException();
+    int index = 0;
+    if (!readNonNegativeIndex(info, 0, index, "Expected a number for segment index")) {
         return env.Null();
     }
-
-    int index = info[0].As<Napi::Number>().Int32Value();
 
     auto deferred = Napi::Promise::Deferred::New(env);
 
@@ -179,18 +203,18 @@ Napi::Value HlsNapi::ts(const Napi::CallbackInfo& info) {
     return deferred.Promise();
 }
 
+// 参数是 master URI 中的 FFmpeg 输入流序号，不是字幕轨道的排列位置；校验失败立即停止查询。
+// 有效索引交给 Hls 同步查找 playlist，不存在的轨道返回 null，不为此创建后台任务。
 Napi::Value HlsNapi::subtitle_m3u8(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     if (!ensureHls(env)) {
         return env.Null();
     }
 
-    if (info.Length() < 1 || !info[0].IsNumber()) {
-        Napi::TypeError::New(env, "Expected a number for stream index").ThrowAsJavaScriptException();
+    int stream_index = 0;
+    if (!readNonNegativeIndex(info, 0, stream_index, "Expected a number for stream index")) {
         return env.Null();
     }
-
-    int stream_index = info[0].As<Napi::Number>().Int32Value();
 
     std::vector<uint8_t> buffer = hls->subtitle_m3u8(stream_index);
 
@@ -201,19 +225,20 @@ Napi::Value HlsNapi::subtitle_m3u8(const Napi::CallbackInfo& info) {
     return Napi::Buffer<uint8_t>::Copy(env, buffer.data(), buffer.size());
 }
 
+// 按 FFmpeg 输入流序号和共享的视频分片索引读取 WebVTT；两个参数都验证通过后才访问 Hls。
+// 非法数值抛 JS TypeError，合法但不存在的轨道/分片返回 null；这里只读取结果，不重新推导时间边界。
 Napi::Value HlsNapi::subtitle(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     if (!ensureHls(env)) {
         return env.Null();
     }
 
-    if (info.Length() < 2 || !info[0].IsNumber() || !info[1].IsNumber()) {
-        Napi::TypeError::New(env, "Expected a number for stream index and a number for segment index").ThrowAsJavaScriptException();
+    int stream_index = 0;
+    int index = 0;
+    if (!readNonNegativeIndex(info, 0, stream_index, "Expected a number for stream index") ||
+        !readNonNegativeIndex(info, 1, index, "Expected a number for segment index")) {
         return env.Null();
     }
-
-    int stream_index = info[0].As<Napi::Number>().Int32Value();
-    int index = info[1].As<Napi::Number>().Int32Value();
 
     std::vector<uint8_t> buffer = hls->subtitle(stream_index, index);
 
@@ -281,6 +306,8 @@ Napi::Value HlsNapi::size(const Napi::CallbackInfo& info) {
     return Napi::Number::New(env, hls->size());
 }
 
+// 显式销毁在 JS 线程停止图片接单并释放实例引用，已提交的 TS/图片任务继续完成，不在这里取消。
+// 返回的 Promise 合并两类结果交付通知；它等待原生 resolve/reject，不等待用户的 then 回调或线程 join。
 Napi::Value HlsNapi::destroy(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     Napi::Promise completion;
@@ -292,17 +319,32 @@ Napi::Value HlsNapi::destroy(const Napi::CallbackInfo& info) {
         completion = deferred.Promise();
     }
 
+    Napi::Promise image_completion;
     if (image_task_pool) {
         // 停止接收新图片任务，已提交任务仍会完成并通过各自的 shared_ptr 保持 Hls 存活。
         image_task_pool->stop();
+        image_completion = image_task_pool->waitForIdle(env);
+    } else {
+        // 从未请求图片时直接视为空闲，不为了销毁而实例化图片池，保持懒加载边界。
+        auto deferred = Napi::Promise::Deferred::New(env);
+        deferred.Resolve(env.Undefined());
+        image_completion = deferred.Promise();
     }
+    // 两类等待者登记后再释放包装对象的引用；后续接口由 ensureHls 拒绝，已有任务由 shared_ptr 保活。
     hls.reset();
     if (log_tsfn) {
         // 手动 destroy 时同样释放 onLog 桥，避免 JS 回调资源悬挂。
         log_tsfn->Release();
         log_tsfn.reset();
     }
-    return completion;
+    // 聚合的是空闲通知而非各任务的结果，图片生成失败仍由原 image() Promise 报告。
+    // Promise.all 原样返回两个通知的结果，因此成功值为 [undefined, undefined]，不是单个 undefined。
+    Napi::Array promises = Napi::Array::New(env, 2);
+    promises.Set(uint32_t{0}, completion);
+    promises.Set(uint32_t{1}, image_completion);
+    Napi::Object promise_constructor = env.Global().Get("Promise").As<Napi::Object>();
+    Napi::Function all = promise_constructor.Get("all").As<Napi::Function>();
+    return all.Call(promise_constructor, { promises });
 }
 
 Napi::Value HlsNapi::configure(const Napi::CallbackInfo& info) {
@@ -313,6 +355,7 @@ Napi::Value HlsNapi::configure(const Napi::CallbackInfo& info) {
     }
 
     Napi::Object options = info[0].As<Napi::Object>();
+    // 默认产品上限为 64；解析失败时保持调度器现有配置，不把超限的临时读取值用于扩大 TS 并发。
     int global_segment_concurrency = 0;
     if (!readRequiredPositiveIntegerOption(env, options, "globalSegmentConcurrency", global_segment_concurrency)) {
         return env.Null();

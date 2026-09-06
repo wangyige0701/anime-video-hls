@@ -77,7 +77,7 @@ double seg_start_time = seg.start_pts * video_tb;
 double seg_end_time = seg.end_pts * video_tb;
 ```
 
-`SubtitleSegment::start_time` 和 `duration` 只用于 WebVTT 内容和字幕 m3u8，不得成为视频分片边界的反向来源。media m3u8 保持 `EXT-X-TARGETDURATION`、`EXTINF`、VOD 和 `ENDLIST` 的现有生成方式，不因本次时间轴修复增加 discontinuity 标签。
+`SubtitleSegment::start_time` 和 `duration` 只用于 WebVTT 内容和字幕 m3u8，不得成为视频分片边界的反向来源。media m3u8 保持 `EXT-X-TARGETDURATION`、`EXTINF`、VOD 和 `ENDLIST` 的现有生成方式，不因时间轴实现增加 discontinuity 标签。
 
 ## JPEG I-frame 图片轨道
 
@@ -185,3 +185,33 @@ Node 图片配置的处理链路固定为：
 5. 图片构造配置变更后覆盖未传配置的默认路径、合法非默认配置，以及错误类型、非整数/奇数尺寸、JPEG 大于分片、缓存小于分片等拒绝路径；确认无效配置在打开媒体和创建线程前抛出 JavaScript `TypeError`。
 6. 图片轨道变更后使用 hls.js 1.7 parser 确认 master 被识别为 `imageCodec=mjpg`；用 `ffprobe` 检查 `init.mp4 + N.m4s` 的分辨率等于本次构造配置，codec 为 `mjpg`、仅含单个 key sample，并确认 `mdat` 是完整 JPEG。
 7. 至少连续请求两个图片分片，确认每个完整 `.m4s` 不超过 `imageMaxSegmentBytes`、PTS 对应各自 `start_pts`，缓存总量遵守 `imageMaxCacheBytes`，并验证 GPU 可用和软件 fallback 两条路径不会改变 TS 输出。
+
+## N-API 参数与资源限制
+
+- N-API 的 TS、字幕和图片索引统一校验为 `0..INT_MAX` 内的有限整数，避免 Int32Value 截断小数、NaN、Infinity 或超范围输入；媒体是否存在对应分片/字幕流仍由 Hls 查询处理。
+- media/subtitle/image 的 playlist 名称限制为非空、最长 128 字节的 ASCII token（字母、数字、点、下划线、连字符），避免 M3U8 引号、换行和路径注入。
+- `src/hls_napi_options.cpp/.h` 的产品级上限为：segmentMinDuration 86400 秒、contextPoolSize 64、imageMaxConcurrency 32、globalSegmentConcurrency 64、图片分片/JPEG 上限配置各 16MiB、缓存上限配置 512MiB；这些是配置允许的最大值，不改变默认值。压缩结果和缓存字节限制不等于 decoder、原始帧或所有实例的总内存限制。
+- 配置解析不是事务式写入：字段缺省保留默认值，失败时可能已经覆盖部分输出字段；调用方必须检查返回值并停止构造或调度器更新，不能消费失败配置。
+
+## 图片任务生命周期
+
+- 图片任务池维护独立且共享所有权的 `IdleState`；`pending` 覆盖排队、执行和已投递但未在 JS 线程交付的任务，不能用只统计后台执行的 `active_tasks` 代替。
+- `destroy()` 先停止图片接单，再等待 TS 与图片任务完成结果交付；`taskFinished()` 只在图片 JS 完成回调中扣减计数并通知等待者。共享状态允许回调晚于 Task 或池对象销毁执行。
+- `destroy()` 聚合的是两类空闲通知，成功值为 `Promise.all()` 返回的 `[undefined, undefined]`；单个图片生成错误由原 `image()` Promise 报告。空闲通知不表示用户的 Promise 回调已执行或工作线程已 join，图片池析构才负责 join。
+
+## FFmpeg Context 异常清理
+
+Hls 构造阶段若图片轨道初始化失败，主动关闭已放入 context pool 的 FFmpeg context，避免构造异常泄漏。
+
+## Playlist 缓存与字幕轨道发布
+
+- 图片 playlist 按固定分片快照懒生成，`playlist_mutex` 保护首次完整序列化和后续缓存读取；重复请求只复制已生成数据，不重复遍历轨道和拼接文本。此缓存不触发解码、无需失效策略；字幕 playlist 保持原有按请求生成行为。
+- master 的字幕 `URI` 使用 FFmpeg 输入流序号，playlist 与 VTT 分片沿用同一 stream index；字幕轨道的输出顺序和默认标记由现有 master 生成逻辑保持不变。
+
+## TS 时间戳约束
+
+TS remux 只执行 av_packet_rescale_ts()；PTS/DTS 原样保留，不强制 DTS <= PTS，不做人工重排或修正。B-frame 的 PTS != DTS 或 PTS < DTS 属于允许输入。
+
+## 预热与懒加载边界
+
+当前原生扩展没有独立的 `warmup()` 或图片预热接口。`Hls` 构造阶段同步完成媒体探测、字幕解码和视频分片边界扫描；TS 数据仍按 `ts(index)` 请求生成。图片 playlist/init 只返回固定元数据，不创建图片线程或 decoder，首次 `image(index)` 请求才启动图片任务池。服务端现有预热行为仅是 `HlsManage` 在 TS 请求后异步预加载后续 TS，不改变原生公开接口。
