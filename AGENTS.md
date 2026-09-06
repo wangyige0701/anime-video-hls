@@ -124,6 +124,7 @@ Node 图片配置的处理链路固定为：
 - 图片完整分片的原生 LRU 默认上限为 8MiB，可由 `imageMaxCacheBytes` 调整；配置值必须至少能容纳一个最大合法分片。
 - 相同分片的并发请求必须 single-flight，后到请求等待首个生成结果，不能重复占用 decoder/GPU。
 - decoder session 随图片线程并发按需创建并复用；JPEG fMP4 使用按总字节限制的 LRU，不能缓存全尺寸解码帧。
+- 图片分片缓存保存 `shared_ptr<const vector<uint8_t>>`，命中和 single-flight 只复制共享指针，不复制完整 m4s；N-API 通过带 finalizer 的 `Buffer::NewOrCopy` 持有共享指针，支持外部内存 Buffer，运行环境禁止外部 Buffer 时自动回退为一次必要复制。
 - 图片 Worker 持有 `shared_ptr<Hls>`，保证 Node `destroy()` 后已提交任务仍可安全结束；Hls 析构前不会销毁正在被图片任务使用的轨道。
 - 图片线程通过 `Napi::ThreadSafeFunction` 回到 JS 线程 resolve/reject Promise，后台线程禁止直接操作 JS 对象。
 

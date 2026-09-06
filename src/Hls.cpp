@@ -667,8 +667,8 @@ std::vector<uint8_t> Hls::image_init() {
     return image_track ? image_track->initSegment() : std::vector<uint8_t>{};
 }
 
-std::vector<uint8_t> Hls::image(int index) {
-    return image_track ? image_track->segment(index) : std::vector<uint8_t>{};
+HlsImageTrack::ImageBuffer Hls::image(int index) {
+    return image_track ? image_track->segment(index) : HlsImageTrack::ImageBuffer{};
 }
 
 // 按既有分片索引从独占借用的输入 context 生成内存 TS，不解码或重编码主视频/音频。

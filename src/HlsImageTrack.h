@@ -23,6 +23,7 @@ struct HlsSegment;
 // 本类只管理图片解码会话和结果缓存，不借用 Hls 的 TS context pool，也不改变媒体时间轴。
 class HlsImageTrack {
 public:
+    using ImageBuffer = std::shared_ptr<const std::vector<uint8_t>>;
     using LogCallback = void (*)(void*, const std::string&, const std::string&);
 
     // segments 是构造时的视频分片快照，后续 playlist、图片 PTS 和 sample duration 都以它为准；
@@ -47,9 +48,10 @@ public:
     // 基于固定分片快照懒生成并缓存文本，线程安全地返回副本；无视频分片时返回空数据。
     std::vector<uint8_t> playlist() const;
 
-    // initSegment 线程安全地懒生成独立 fMP4 初始化段；segment 按分片索引懒生成媒体段。
+    // initSegment 线程安全地懒生成独立 fMP4 初始化段；segment 按分片索引懒生成媒体段，
+    // 返回只读共享数据，调用方只复制 shared_ptr，不复制完整图片分片。
     std::vector<uint8_t> initSegment();
-    std::vector<uint8_t> segment(int index);
+    ImageBuffer segment(int index);
 
 private:
     // 每个会话拥有独立 demuxer、decoder 和可选硬件设备，供一个图片任务独占使用。
@@ -57,7 +59,7 @@ private:
 
     // iterator 直接指向 LRU 链表节点，使缓存命中提升和淘汰都保持常数复杂度。
     struct CacheEntry {
-        std::vector<uint8_t> data;
+        ImageBuffer data;
         std::list<int>::iterator lru_position;
     };
 
@@ -70,7 +72,7 @@ private:
     std::vector<uint8_t> buildInitSegment();
 
     // 调用方持有 cache_mutex；插入前按总字节数淘汰最久未使用的完整 m4s。
-    void insertCache(int index, std::vector<uint8_t> data);
+    void insertCache(int index, ImageBuffer data);
     void log(const std::string& level, const std::string& message) const;
 
     std::string input_path;

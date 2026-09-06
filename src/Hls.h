@@ -3,6 +3,7 @@
 #pragma once
 
 #include <hls_image_config.h>
+#include <HlsImageTrack.h>
 
 extern "C" {
 #include <libavformat/avformat.h>
@@ -24,8 +25,6 @@ extern "C" {
 #include <cmath>
 #include <algorithm>
 #include <unordered_map>
-
-class HlsImageTrack;
 
 struct HlsSegment {
     int index = 0;
@@ -106,7 +105,7 @@ public:
 
     std::vector<uint8_t> image_init();
 
-    std::vector<uint8_t> image(int index);
+    HlsImageTrack::ImageBuffer image(int index);
 
     int size() const { return segments.size(); }
 

@@ -22,7 +22,7 @@ namespace {
     // 原生线程不能直接创建或操作 JS 值，因此先把二进制结果或错误文本放到堆对象中，
     // 再通过 ThreadSafeFunction 把所有权交给 JS 主线程回调。
     struct ImageResult {
-        std::vector<uint8_t> data;
+        HlsImageTrack::ImageBuffer data;
         std::string error;
     };
 
@@ -225,7 +225,7 @@ void HlsImageTaskPool::run() {
         auto* result = new ImageResult();
         try {
             result->data = task->hls->image(task->index);
-            if (result->data.empty()) {
+            if (!result->data || result->data->empty()) {
                 result->error = "Image segment was not found";
             }
         } catch (const std::exception& error) {
@@ -242,10 +242,15 @@ void HlsImageTaskPool::run() {
                 if (!value->error.empty()) {
                     deferred.Reject(Napi::Error::New(env, value->error).Value());
                 } else {
-                    deferred.Resolve(Napi::Buffer<uint8_t>::Copy(
+                    auto* owner = new HlsImageTrack::ImageBuffer(value->data);
+                    deferred.Resolve(Napi::Buffer<uint8_t>::NewOrCopy(
                         env,
-                        value->data.data(),
-                        value->data.size()
+                        const_cast<uint8_t*>(owner->get()->data()),
+                        owner->get()->size(),
+                        [](Napi::Env, uint8_t*, HlsImageTrack::ImageBuffer* buffer) {
+                            delete buffer;
+                        },
+                        owner
                     ));
                 }
             } catch (...) {

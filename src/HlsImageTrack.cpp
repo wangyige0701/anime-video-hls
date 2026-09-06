@@ -770,7 +770,7 @@ void HlsImageTrack::releaseDecoderSession(std::unique_ptr<DecoderSession> sessio
     decoder_pool.push_back(std::move(session));
 }
 
-std::vector<uint8_t> HlsImageTrack::segment(int index) {
+HlsImageTrack::ImageBuffer HlsImageTrack::segment(int index) {
     if (index < 0 || index >= static_cast<int>(segments.size())) {
         return {};
     }
@@ -808,15 +808,17 @@ std::vector<uint8_t> HlsImageTrack::segment(int index) {
         throw;
     }
 
+    ImageBuffer buffer;
     {
         std::lock_guard<std::mutex> lock(cache_mutex);
         generating.erase(index);
         if (!result.empty()) {
-            insertCache(index, result);
+            buffer = std::make_shared<const std::vector<uint8_t>>(std::move(result));
+            insertCache(index, buffer);
         }
     }
     cache_cv.notify_all();
-    return result;
+    return buffer;
 }
 
 std::vector<uint8_t> HlsImageTrack::generateSegment(int index, DecoderSession& session) {
@@ -949,21 +951,21 @@ std::vector<uint8_t> HlsImageTrack::generateSegment(int index, DecoderSession& s
     return result;
 }
 
-void HlsImageTrack::insertCache(int index, std::vector<uint8_t> data) {
+void HlsImageTrack::insertCache(int index, ImageBuffer data) {
     // 缓存完整 m4s 而非解码帧，并按总字节数限制内存；调用方已持有 cache_mutex。
     // Node 构造校验保证 max_cache_bytes >= max_segment_bytes，因此单个合法分片一定可进入空缓存；
     // 使用减法比较而不是 cache_bytes + data.size()，避免容量接近 size_t 上限时发生加法溢出。
-    while (!lru.empty() && data.size() > config.max_cache_bytes - cache_bytes) {
+    while (!lru.empty() && data->size() > config.max_cache_bytes - cache_bytes) {
         int evicted_index = lru.front();
         lru.pop_front();
         auto evicted = cache.find(evicted_index);
         if (evicted != cache.end()) {
-            cache_bytes -= evicted->second.data.size();
+            cache_bytes -= evicted->second.data->size();
             cache.erase(evicted);
         }
     }
     lru.push_back(index);
-    cache_bytes += data.size();
+    cache_bytes += data->size();
     cache[index] = CacheEntry{std::move(data), std::prev(lru.end())};
 }
 
