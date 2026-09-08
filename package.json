@@ -3,7 +3,8 @@
 	"version": "1.0.0",
 	"main": "index.js",
 	"scripts": {
-		"i": "pnpm install --ignore-workspace",
+		"i": "pnpm --dir . install --ignore-workspace",
+		"init:local": "node init-local-config.js",
 		"build": "node cmake-build.js",
 		"build:q": "node cmake-build.js --quick",
 		"test": "echo \"Error: no test specified\" && exit 1"

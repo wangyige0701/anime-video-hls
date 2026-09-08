@@ -1,10 +1,22 @@
-cmake_minimum_required(VERSION 3.15)
+cmake_minimum_required(VERSION 3.21)
 project(hls LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-set(FFMPEG_ROOT "D:/libs/ffmpeg/ffmpeg-7.1.1-full_build-shared")
+# 个人 SDK 路径由本地 preset 或 -D 传入；缓存声明不覆盖用户选择，缺失时在编译前失败。
+set(FFMPEG_ROOT "" CACHE PATH "FFmpeg shared SDK root (include, lib, bin)")
+if(NOT FFMPEG_ROOT)
+    message(FATAL_ERROR "Set FFMPEG_ROOT in CMakeUserPresets.json; run npm run init:local first.")
+endif()
+foreach(FFMPEG_DIRECTORY include lib bin)
+    if(NOT IS_DIRECTORY "${FFMPEG_ROOT}/${FFMPEG_DIRECTORY}")
+        message(FATAL_ERROR "FFMPEG_ROOT is missing directory: ${FFMPEG_ROOT}/${FFMPEG_DIRECTORY}")
+    endif()
+endforeach()
+if(NOT EXISTS "${FFMPEG_ROOT}/include/libavformat/avformat.h")
+    message(FATAL_ERROR "FFMPEG_ROOT must point to a shared SDK with FFmpeg development headers.")
+endif()
 
 include_directories("${FFMPEG_ROOT}/include")
 link_directories("${FFMPEG_ROOT}/lib")

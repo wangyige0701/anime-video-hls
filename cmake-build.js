@@ -6,7 +6,7 @@ const rootDir = __dirname;
 const buildDir = path.join(rootDir, "build");
 const mode = process.argv[2];
 const quick = mode === "q" || mode === "quick" || mode === "--quick" || mode === "-q";
-const config = process.env.CMAKE_BUILD_CONFIG || "Release";
+const config = process.env.CMAKE_BUILD_CONFIG;
 
 function run(command, args) {
 	const result = spawnSync(command, args, {
@@ -15,6 +15,9 @@ function run(command, args) {
 		shell: process.platform === "win32",
 	});
 
+	if (result.error) {
+		console.error(`Could not run ${command}: ${result.error.message}`);
+	}
 	if (result.status !== 0) {
 		process.exit(result.status || 1);
 	}
@@ -31,11 +34,23 @@ function prepareBuildDir() {
 	fs.mkdirSync(buildDir, { recursive: true });
 }
 
-if (!quick) {
-	prepareBuildDir();
-	run("cmake", ["-S", ".", "-B", "build", `-DCMAKE_BUILD_TYPE=${config}`]);
-	run("cmake", ["--build", "build", "--config", config]);
+// 私有路径必须持久保存在 build 之外；缺失时先提示初始化，避免完整构建提前清空缓存。
+if (!fs.existsSync(path.join(rootDir, "CMakeUserPresets.json"))) {
+	console.error("Missing CMakeUserPresets.json. Run npm run init:local and configure your local paths.");
+	process.exit(1);
 }
 
-// CMakeLists.txt 定义的原生模块目标是 hls；不存在名为 package 的 CMake target。
-run("cmake", ["--build", "build", "--target", "hls", "--config", config]);
+if (!quick) {
+	prepareBuildDir();
+}
+
+// 快速构建也重新配置以消费个人路径并生成编译数据库，但保留已有对象文件。
+// 未显式设置环境变量时遵循 preset 的构建类型；更换编译器或生成器仍需完整构建。
+const configureArgs = ["--preset", "local"];
+if (config) {
+	configureArgs.push(`-DCMAKE_BUILD_TYPE=${config}`);
+}
+run("cmake", configureArgs);
+
+// 公共 build preset 统一选择 hls 目标，避免完整构建重复执行链接和 DLL 复制。
+run("cmake", ["--build", "--preset", "local"]);

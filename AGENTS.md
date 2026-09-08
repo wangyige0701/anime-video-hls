@@ -128,6 +128,17 @@ Node 图片配置的处理链路固定为：
 - 图片 Worker 持有 `shared_ptr<Hls>`，保证 Node `destroy()` 后已提交任务仍可安全结束；Hls 析构前不会销毁正在被图片任务使用的轨道。
 - 图片线程通过 `Napi::ThreadSafeFunction` 回到 JS 线程 resolve/reject Promise，后台线程禁止直接操作 JS 对象。
 
+## 本地构建与个人配置
+
+- 构建最低要求为 CMake 3.21，使用 schema version 3 的 Presets；当前为 Ninja 驱动 MinGW GCC，使用 FFmpeg shared SDK 和仓库内 `libnode.dll.a`，不因路径可配置而假设兼容 MSVC。
+- `CMakePresets.json` 提交公共配置：`hls-base` 固定 `Ninja`、`${sourceDir}/build`、默认 Release 和编译数据库导出；`hls-build-base` 统一选择 `hls` 目标。不得加入开发者机器的绝对路径。
+- `CMakeUserPresets.json.example` 提交个人配置模板，包含继承公共配置的 `local` configure/build presets。`init-local-config.js`（`npm run init:local`）独立于依赖安装创建被 Git 忽略的 `CMakeUserPresets.json`，已有文件或并发创建时不覆盖；其他读写错误以非零退出码报告。环境变量 `FFMPEG_ROOT`、`CC`、`CXX`、`CMAKE_MAKE_PROGRAM` 仅用于首次填充，未提供的字段保留模板默认值。
+- 个人配置维护 `FFMPEG_ROOT` 和 C/C++ 编译器路径；编译器默认从 `PATH` 解析，字段只接受可执行文件名称或路径，不接受附带参数的命令字符串。模板省略 `CMAKE_MAKE_PROGRAM`，由 CMake 查找 Ninja；如通过个人配置或初始化环境变量显式设置，必须指向 Ninja，不能指向 Make。旧个人配置中的 Make 路径需手动移除后完整构建，初始化脚本不自动迁移已有文件。个人配置不得覆盖固定的 `build` 输出目录。`CMakeLists.txt` 将 `FFMPEG_ROOT` 声明为不强制覆盖的 `CACHE PATH`，配置阶段拒绝空路径、缺失的 `include/lib/bin` 目录及缺失的 `libavformat/avformat.h`。
+- `cmake-build.js` 在清理前检查个人配置存在；完整构建清理项目内 `build`，快速构建保留对象文件，两者均通过 `cmake --preset local` 重新配置，然后只构建一次 `local` build preset。快速构建支持首次配置；更换编译器或生成器必须完整构建。显式 `CMAKE_BUILD_CONFIG` 环境变量覆盖本次配置的 `CMAKE_BUILD_TYPE`，否则遵循 preset。
+- `.vscode/c_cpp_properties.json` 引用 `build/compile_commands.json` 获取实际编译器、include、宏与 C++ 标准，不维护个人路径；未生成编译数据库时使用项目相对路径和 C++17 作为基础兜底。
+- `package.json` 的 `i` 为 `pnpm --dir . install --ignore-workspace`；在本目录执行 `npm run i` 使用本项目的锁文件与依赖目录，不参与父目录 pnpm workspace，也不调用父目录安装脚本。若生成本地 `.pnpm-store`，该缓存目录由 Git 忽略。`npm i` 不等于执行这个自定义脚本，不要混用说明。
+- 配置流程验证包括 `git diff --check`、preset 列举及 `npm run build:q`；验证初始化缺省/环境填充/重复执行、缺失本地文件提示、无效 SDK 拒绝、编译数据库生成与 Git 忽略。纯构建配置调整不改变 TS、字幕和图片接口；媒体回归仍按实际涉及的功能执行。
+
 ## 架构文档同步要求
 
 每次修改项目代码、构建配置或运行流程时，都必须同步检查并维护本 `AGENTS.md`。凡是影响项目架构、模块职责、调用关系、数据结构、关键处理流程、外部接口、构建方式、运行约束或验证方法的内容，都应在同一次修改中整理到本文档，确保后续开发可以直接查到当前实现方式和约束。

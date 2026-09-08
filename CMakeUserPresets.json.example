@@ -1,0 +1,21 @@
+{
+	"version": 3,
+	"configurePresets": [
+		{
+			"name": "local",
+			"inherits": "hls-base",
+			"cacheVariables": {
+				"FFMPEG_ROOT": "",
+				"CMAKE_C_COMPILER": "gcc",
+				"CMAKE_CXX_COMPILER": "g++"
+			}
+		}
+	],
+	"buildPresets": [
+		{
+			"name": "local",
+			"inherits": "hls-build-base",
+			"configurePreset": "local"
+		}
+	]
+}
