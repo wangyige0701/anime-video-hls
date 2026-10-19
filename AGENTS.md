@@ -6,8 +6,9 @@
 
 - `Hls::Hls()` 打开输入媒体，选择主视频流，扫描字幕流，并预先计算所有视频分片的边界。
 - 分片边界来自视频流的整数 PTS，且始终使用 `video_time_base` 解释；关键帧是可独立解码的分片起点。
-- `Hls::generateSegment()` 每次从 context pool 获取一个独立的 `AVFormatContext`，seek 到目标 PTS 后读取 packet，将主视频和可被 MPEG-TS 支持的音频直接 remux 到内存 TS。
-- remux 不解码、不重编码，也不主动重写原始 PTS/DTS，只在写入输出流前用 `av_packet_rescale_ts()` 转换时间基。
+- `Hls::generateSegment()` 每次从 context pool 获取一个独立的 `AVFormatContext`，seek 到目标 PTS 后读取 packet，将主视频和音频写入内存 TS；主视频与音频白名单直接 remux，其他音频在当前 TS Worker 内实时转为 AAC。
+- 主视频和白名单音频的 remux 不解码、不重编码，也不主动重写原始 PTS/DTS，只在写入输出流前用 `av_packet_rescale_ts()` 转换时间基。
+- `HlsAudioTranscoder` 为每条非白名单音轨维护 decoder、libswresample、`AVAudioFifo` 与 AAC-LC encoder；它由当前 TS Worker 顺序驱动并写入同一个 muxer，不创建额外音频线程。
 - H.264/H.265 在需要时经过 `h264_mp4toannexb` 或 `hevc_mp4toannexb` BSF，转换为 MPEG-TS 需要的 Annex B 码流；字幕则单独解码并生成 WebVTT 分片。
 - media/subtitle m3u8 共享同一组分片序号和时间范围，TS 使用 `resend_headers` 确保每个分片包含 PAT/PMT 等必要信息，整体仍是连续的 VOD 时间轴。
 - `HlsImageTrack` 使用同一组 `HlsSegment` 生成 hls.js 1.7 图片 I-frame 轨道；图片在请求时才解码、缩放和编码，不参与 TS remux，也不改变视频或字幕时间轴。
@@ -19,7 +20,7 @@
 
 1. **Segment 边界只由视频 KEY PTS 决定。** 音频、字幕或浮点秒数不能创建或移动视频 segment 边界。
 2. **`start_pts/end_pts` 是唯一的 segment 时间轴。** 它们使用视频流 `time_base` 下的整数 PTS；`duration` 仅用于输出展示。
-3. **`seek(BACKWARD)` 后必须丢弃 `start_pts` 之前的数据，并等待真正的起始 KEY。** 在视频起始关键帧确认前，任何音频 packet 也不得写入当前 segment。
+3. **`seek(BACKWARD)` 后必须丢弃 `start_pts` 之前的数据，并等待真正的起始 KEY。** 在视频起始关键帧确认前，位于起点后的音频可以有限暂存，但不得写入当前 segment。
 4. **Remux 阶段不要人为修改正常 PTS/DTS，只做 `av_packet_rescale_ts()`。** B-frame 的 `PTS != DTS` 或 `pts < dts` 可能是正常编码结果。
 5. **所有 TS 属于连续 VOD 时间轴，不使用 `initial_discontinuity` / `EXT-X-DISCONTINUITY`。**
 6. **每个现有视频 segment 最多对应一张预览图。** 图片使用该段 `start_pts` 的关键帧；`end_pts` 是下一段的 `start_pts` 且不属于当前段，禁止把结束关键帧重复写进当前图片分片。
@@ -42,11 +43,21 @@
 
 `avformat_seek_file(..., AVSEEK_FLAG_BACKWARD)` 允许 FFmpeg 返回目标 PTS 之前的关键帧。例如目标是 10 秒时，demuxer 可能先返回 8 秒关键帧。`generateSegment()` 必须在 `video_started` 变为 true 之前丢弃所有 `pkt.pts < start_pts` 的 packet，并继续等待第一个 `pkt.pts >= start_pts` 的关键帧。
 
-只有视频真正开始后才允许写入音频。否则音频可能从视频目标点之前进入分片，造成相邻分片重叠、画面跳回、重复或循环。
+只有视频真正开始后才允许写入音频。否则音频可能从视频目标点之前进入分片，造成相邻分片重叠、画面跳回、重复或循环。容器交织顺序可能先返回 `start_pts` 之后的音频、再返回起始视频关键帧；这些音频按 demux 顺序暂存，确认关键帧后再回放。暂存只接收时间戳不早于当前分片起点的音频，并同时限制 packet 数和总字节数；无时间戳或超出限制时不得无界占用内存。
 
 seek 成功后不要在 `generateSegment()` 中立即调用 `avformat_flush(input_ctx)`，避免人为干扰 seek 后的读取状态。`releaseCtx()` 归还 context pool 前的 flush 用于清理池中 context 的读状态，属于不同用途，应保留。
 
 每个分片第一次真正写出的关键帧都应记录 `actualStartPts`、`targetStartPts` 和 `startDelta`。`startDelta` 接近 0 表示对齐正常；若出现明显负值，优先检查 seek 和 demuxer 索引，不要立即重新加入人工时间戳修正。
+
+## 音频 remux 与实时转码
+
+- 直接 remux 白名单为 AAC、MP2、MP3、AC3、EAC3、DTS 和 TrueHD；该列表只表示允许原编码进入 MPEG-TS，不参与分片边界计算。
+- 白名单外的音频不能静默丢弃，由 `HlsAudioTranscoder` 解码、重采样后编码为 AAC-LC。尽量保留源采样率和声道布局；编码器不支持时回退到可用采样率与相同声道数或双声道布局。
+- 单声道 AAC 默认 128kbps、双声道 192kbps，多声道按每声道 64kbps 计算且最高 512kbps。编码输出流继承输入流 metadata 与 disposition。
+- 每条待转码音轨拥有独立 decoder、resampler、FIFO 和 encoder，但都在调用 `Hls::generateSegment()` 的同一个 TS Worker 内顺序执行。禁止另开音频线程或并发调用同一个输入 `AVFormatContext` 或输出 muxer。
+- 输入 packet 保持所属音频流时间基进入 decoder；解码帧时间戳转换到 AAC encoder 时间基，编码 packet 再转换到输出流时间基。不得拿视频 time base 直接解释音频时间戳，也不得用音频时间戳移动视频分片边界。
+- 分片结束时按 decoder、resampler、FIFO、encoder 的顺序排空，最后不足一个 AAC frame 的样本按编码器能力输出或补静音。AAC 固有的编码预滚可以使首个编码 packet 的时间戳略早于视频关键帧，这不等同于把 `start_pts` 之前的源音频写入分片。
+- 初始化或处理任一阶段失败时，当前 TS 分片生成必须明确失败并记录对应输入流及 FFmpeg 错误，不能退化成无声音频。`CMakeLists.txt` 必须链接 `swresample`。
 
 ## PTS/DTS 与 remux 规则
 
@@ -179,6 +190,8 @@ Node 图片配置的处理链路固定为：
 - 分片起点/终点计算，以及最后一段的结束 PTS 处理
 - `AVSEEK_FLAG_BACKWARD` 后丢弃目标 PTS 之前 packet 的逻辑
 - 第一个视频关键帧开启分片、视频开始前禁止写音频的逻辑
+- 视频关键帧确认前仅暂存起点后的音频、确认后按原顺序回放以及暂存上限
+- 白名单外音频在同一 TS Worker 内经过 decoder、resampler、FIFO、AAC encoder 并完整 flush 的逻辑
 - PTS/DTS 只做 time_base 转换、不做人工修正的原因
 - BSF send/receive/drain 的 packet 所有权和错误处理
 - `resend_headers` 与连续 VOD 时间轴的关系
@@ -194,9 +207,10 @@ Node 图片配置的处理链路固定为：
 2. 使用项目现有的 `npm run build:q` 或等价 CMake 构建，确认 C++ 源文件能够编译；若链接阶段因正在运行的 Node 进程占用 `hls.node` 失败，应记录为环境占用问题并在释放文件后重试。
 3. 针对曾出现循环的视频请求连续的 `0.ts`、`1.ts`、`2.ts`、`3.ts`，检查 `actualStartPts`、`targetStartPts`、`startDelta` 是否接近预期。
 4. 同时观察 FFmpeg 是否继续报告 `non monotonically increasing dts`、`pts < dts` 或 `Timestamps are unset`，并优先追查原始 PTS/DTS，而不是恢复全局人工修正。
-5. 图片构造配置变更后覆盖未传配置的默认路径、合法非默认配置，以及错误类型、非整数/奇数尺寸、JPEG 大于分片、缓存小于分片等拒绝路径；确认无效配置在打开媒体和创建线程前抛出 JavaScript `TypeError`。
-6. 图片轨道变更后使用 hls.js 1.7 parser 确认 master 被识别为 `imageCodec=mjpg`；用 `ffprobe` 检查 `init.mp4 + N.m4s` 的分辨率等于本次构造配置，codec 为 `mjpg`、仅含单个 key sample，并确认 `mdat` 是完整 JPEG。
-7. 至少连续请求两个图片分片，确认每个完整 `.m4s` 不超过 `imageMaxSegmentBytes`、PTS 对应各自 `start_pts`，缓存总量遵守 `imageMaxCacheBytes`，并验证 GPU 可用和软件 fallback 两条路径不会改变 TS 输出。
+5. 音频策略变更后，分别使用白名单和非白名单音频连续生成至少四个 TS；用 `ffprobe` 确认非白名单输出为 AAC、采样率和声道数合理且每段均有音轨，再用 `ffmpeg -map 0:v:0 -map 0:a:0 -f null` 验证连续分片可解码。
+6. 图片构造配置变更后覆盖未传配置的默认路径、合法非默认配置，以及错误类型、非整数/奇数尺寸、JPEG 大于分片、缓存小于分片等拒绝路径；确认无效配置在打开媒体和创建线程前抛出 JavaScript `TypeError`。
+7. 图片轨道变更后使用 hls.js 1.7 parser 确认 master 被识别为 `imageCodec=mjpg`；用 `ffprobe` 检查 `init.mp4 + N.m4s` 的分辨率等于本次构造配置，codec 为 `mjpg`、仅含单个 key sample，并确认 `mdat` 是完整 JPEG。
+8. 至少连续请求两个图片分片，确认每个完整 `.m4s` 不超过 `imageMaxSegmentBytes`、PTS 对应各自 `start_pts`，缓存总量遵守 `imageMaxCacheBytes`，并验证 GPU 可用和软件 fallback 两条路径不会改变 TS 输出。
 
 ## N-API 参数与资源限制
 
@@ -222,7 +236,7 @@ Hls 构造阶段若图片轨道初始化失败，主动关闭已放入 context p
 
 ## TS 时间戳约束
 
-TS remux 只执行 av_packet_rescale_ts()；PTS/DTS 原样保留，不强制 DTS <= PTS，不做人工重排或修正。B-frame 的 PTS != DTS 或 PTS < DTS 属于允许输入。
+主视频和白名单音频的 TS remux 只执行 `av_packet_rescale_ts()`；PTS/DTS 原样保留，不强制 DTS <= PTS，不做人工重排或修正。B-frame 的 `PTS != DTS` 或 `PTS < DTS` 属于允许输入。非白名单音频的时间戳由 `HlsAudioTranscoder` 按音频输入流、AAC encoder 和输出流各自的 time base 分阶段转换，不适用“原 packet 时间戳原样保留”的 remux 约束。
 
 ## 预热与懒加载边界
 

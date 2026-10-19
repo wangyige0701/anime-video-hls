@@ -43,6 +43,7 @@ add_definitions(-DNAPI_VERSION=8)
 # =========
 add_library(hls SHARED
     src/Hls.cpp
+    src/HlsAudioTranscoder.cpp
     src/FFmpegLog.cpp
     src/hls_napi.cpp
     src/hls_napi_options.cpp
@@ -68,6 +69,7 @@ target_link_libraries(hls
     avformat
     avcodec
     avutil
+    swresample
     avfilter
     swscale
     ${CMAKE_CURRENT_SOURCE_DIR}/libnode.dll.a

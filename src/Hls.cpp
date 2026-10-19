@@ -1,6 +1,7 @@
 // Hls.cpp
 
 #include <Hls.h>
+#include <HlsAudioTranscoder.h>
 #include <HlsImageTrack.h>
 #include <FFmpegLog.h>
 
@@ -14,7 +15,7 @@ namespace {
     }
 
     // MPEG-TS 容器并不是任意音频编码都能直接封装。
-    // 这里列出常见且 TS muxer 支持度较好的音频编码；不在列表里的音频流会被跳过，避免写 header 或 packet 时失败。
+    // 这里列出直接 remux 的白名单；不在列表里的音频流统一在当前 TsWorker 内转为 AAC。
     bool isTsAudioCodec(AVCodecID codec_id) {
         switch (codec_id) {
             case AV_CODEC_ID_AAC:
@@ -26,13 +27,13 @@ namespace {
             case AV_CODEC_ID_TRUEHD:
                 return true;
             default:
-                // 其他音频编码暂不直接写入 TS，避免 muxer 在写 header 或 packet 时失败。
+                // 其他音频编码不能直接写入 TS，交给实时 AAC 转码链。
                 return false;
         }
     }
 
-    // 本项目的 ts 分片只承载“主视频流 + 可进入 TS 的音频流”。
-    // 字幕流单独转成 WebVTT 分片，不混进 MPEG-TS，方便 HLS 通过 EXT-X-MEDIA 引用。
+    // 本项目的 TS 分片承载主视频流和全部音频流。白名单音频直接 remux，其他音频
+    // 在当前 TsWorker 内转为 AAC；字幕仍单独转成 WebVTT，不混进 MPEG-TS。
     bool shouldMuxToTs(const AVCodecParameters* codecpar, bool is_primary_video) {
         if (!codecpar) {
             return false;
@@ -43,7 +44,7 @@ namespace {
         }
 
         if (codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
-            return isTsAudioCodec(codecpar->codec_id);
+            return true;
         }
 
         return false;
@@ -87,6 +88,14 @@ namespace {
         const char* name = av_get_media_type_string(type);
         return name ? std::string(name) : "unknown";
     }
+
+    struct PacketDeleter {
+        void operator()(AVPacket* packet) const {
+            av_packet_free(&packet);
+        }
+    };
+
+    using PacketPtr = std::unique_ptr<AVPacket, PacketDeleter>;
 
 }
 
@@ -678,8 +687,9 @@ HlsImageTrack::ImageBuffer Hls::image(int index) {
     return image_track ? image_track->segment(index) : HlsImageTrack::ImageBuffer{};
 }
 
-// 按既有分片索引从独占借用的输入 context 生成内存 TS，不解码或重编码主视频/音频。
-// start_pts/end_pts 的单位始终是视频 time_base；输出时间基转换不参与分片边界计算。
+// 按既有分片索引从独占借用的输入 context 生成内存 TS。主视频和白名单音频直接
+// remux，其他音频在同一个 TsWorker 内实时转为 AAC；start_pts/end_pts 仍只使用视频
+// time_base，音频转码不能创建或移动分片边界。
 std::vector<uint8_t> Hls::generateSegment(int index) {
     std::vector<uint8_t> segment_data;
 
@@ -726,9 +736,53 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
     int stream_index = 0;
     // stream_map 记录输入流 index 到输出流 index 的映射；值为 -1 表示该输入流不写入 ts。
     std::vector<int> stream_map(input_ctx->nb_streams, -1);
+    // 每条非白名单音频流持有自己的 decoder/resampler/AAC encoder，但这些对象都由
+    // 当前分片 Worker 顺序驱动，不创建内部线程，也不并发写 output_ctx。
+    std::unordered_map<int, std::unique_ptr<HlsAudioTranscoder>> audio_transcoders;
+
+    // demux 的交织顺序可能先返回分片起点后的音频，再返回起点视频关键帧。先有限暂存这些
+    // 音频，确认视频起点后按原顺序写入，避免每段开头固定丢失一小段声音。
+    std::deque<PacketPtr> pending_audio_packets;
+    size_t pending_audio_bytes = 0;
+    constexpr size_t max_pending_audio_packets = 4096;
+    constexpr size_t max_pending_audio_bytes = 8 * 1024 * 1024;
 
     AVPacket pkt{};
     bool video_started = false;
+
+    auto write_audio_packet = [&](AVPacket* audio_packet) -> int {
+        const int input_index = audio_packet->stream_index;
+        AVStream* input_stream = input_ctx->streams[input_index];
+        AVStream* output_stream = output_ctx->streams[stream_map[input_index]];
+
+        auto audio_transcoder = audio_transcoders.find(input_index);
+        if (audio_transcoder != audio_transcoders.end()) {
+            std::string audio_error;
+            int audio_result =
+                audio_transcoder->second->push(audio_packet, output_ctx, audio_error);
+            if (audio_result < 0) {
+                err_msg =
+                    "Audio transcoding failed for stream " + std::to_string(input_index) +
+                    ", detail=" + audio_error;
+            }
+            return audio_result;
+        }
+
+        // 白名单音频沿用直接 remux 路径，只转换所属流的时间基。
+        av_packet_rescale_ts(
+            audio_packet,
+            input_stream->time_base,
+            output_stream->time_base
+        );
+        audio_packet->stream_index = stream_map[input_index];
+        audio_packet->pos = -1;
+        int audio_result = av_interleaved_write_frame(output_ctx, audio_packet);
+        if (audio_result < 0) {
+            err_msg =
+                "Write audio packet failed for stream " + std::to_string(input_index);
+        }
+        return audio_result;
+    };
 
     // seek 到目标时间
     // seek 到当前分片的起始 pts。AVSEEK_FLAG_BACKWARD 表示允许退到前一个关键帧，
@@ -763,15 +817,9 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
         AVStream* in_stream = input_ctx->streams[i];
         AVCodecParameters* codecpar = in_stream->codecpar;
 
-        // 这里只 remux 主视频流和 TS 支持的音频流；字幕走 WebVTT，不进入 ts。
+        // 这里只处理主视频流和音频流；字幕走 WebVTT，不进入 TS。
         if (!shouldMuxToTs(codecpar, i == (unsigned int) video_stream_index)) {
-            if (codecpar && codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
-                log(
-                    "warn",
-                    "Skipping unsupported audio stream index=" + std::to_string(i) +
-                        ", codec=" + codecName(codecpar->codec_id)
-                );
-            } else if (codecpar && codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+            if (codecpar && codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
                 log(
                     "debug",
                     "Skipping non-primary video stream index=" + std::to_string(i) +
@@ -795,7 +843,38 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
             goto cleanup;
         }
 
-        // 转封装的核心是复制编码参数并换容器，不做 decode/encode，所以速度快且不损画质。
+        stream_map[i] = stream_index++;
+        if (codecpar->codec_type == AVMEDIA_TYPE_AUDIO && !isTsAudioCodec(codecpar->codec_id)) {
+            std::string audio_error;
+            auto transcoder = HlsAudioTranscoder::create(
+                in_stream,
+                out_stream,
+                stream_map[i],
+                audio_error
+            );
+            if (!transcoder) {
+                ret = AVERROR(EINVAL);
+                err_msg =
+                    "Initialize audio transcoder failed for stream " + std::to_string(i) +
+                    ", codec=" + codecName(codecpar->codec_id) +
+                    ", detail=" + audio_error;
+                goto cleanup;
+            }
+            log(
+                "info",
+                "Transcoding audio stream input=" + std::to_string(i) +
+                    " -> output=" + std::to_string(stream_map[i]) +
+                    ", sourceCodec=" + codecName(codecpar->codec_id) +
+                    ", outputCodec=aac" +
+                    ", sampleRate=" + std::to_string(transcoder->sampleRate()) +
+                    ", channels=" + std::to_string(transcoder->channels()) +
+                    ", bitRate=" + std::to_string(transcoder->bitRate())
+            );
+            audio_transcoders.emplace(i, std::move(transcoder));
+            continue;
+        }
+
+        // 主视频和白名单音频只复制编码参数并更换容器，不做 decode/encode。
         if ((ret = avcodec_parameters_copy(out_stream->codecpar, codecpar)) < 0) {
             err_msg = "Copy codec parameters failed: " + std::to_string(ret);
             goto cleanup;
@@ -803,7 +882,6 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
 
         // 创建输出流时，设置时间基与输入流相同
         copyStreamProperties(out_stream, in_stream);
-        stream_map[i] = stream_index++;
         log(
             "debug",
             "Muxing stream input=" + std::to_string(i) +
@@ -908,11 +986,64 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
                     "Segment " + std::to_string(index) +
                     " actualStartPts=" + std::to_string(pkt.pts) +
                     ", targetStartPts=" + std::to_string(start_pts) +
-                    ", startDelta=" + formatDuration(delta)
+                    ", startDelta=" + formatDuration(delta) +
+                    ", pendingAudioPackets=" +
+                    std::to_string(pending_audio_packets.size())
                 );
+
+                // 必须在当前视频关键帧之后才确认分片起点，但暂存音频在 demux 时间线上位于
+                // 该关键帧之前，因此先按原读取顺序送入 mux/transcoder，再写当前视频 packet。
+                while (!pending_audio_packets.empty()) {
+                    PacketPtr audio_packet = std::move(pending_audio_packets.front());
+                    pending_audio_packets.pop_front();
+                    ret = write_audio_packet(audio_packet.get());
+                    if (ret < 0) {
+                        goto cleanup;
+                    }
+                }
+                pending_audio_bytes = 0;
             }
         } else if (!video_started) {
+            // seek 可能退到上一关键帧；只暂存位于当前分片起点及之后的音频，绝不把上一
+            // 分片的音频带入当前分片。无时间戳 packet 无法安全判断归属，因此仍然丢弃。
+            const int64_t packet_pts =
+                pkt.pts != AV_NOPTS_VALUE ? pkt.pts : pkt.dts;
+            const int64_t audio_start_pts = av_rescale_q(
+                start_pts,
+                video_time_base,
+                in_stream->time_base
+            );
+            if (packet_pts != AV_NOPTS_VALUE && packet_pts >= audio_start_pts) {
+                if (pending_audio_packets.size() >= max_pending_audio_packets ||
+                    pending_audio_bytes + static_cast<size_t>(std::max(0, pkt.size)) >
+                        max_pending_audio_bytes) {
+                    ret = AVERROR(ENOBUFS);
+                    err_msg = "Pending audio before video keyframe exceeded safety limit";
+                    av_packet_unref(&pkt);
+                    goto cleanup;
+                }
+
+                AVPacket* cloned_packet = av_packet_clone(&pkt);
+                if (!cloned_packet) {
+                    ret = AVERROR(ENOMEM);
+                    err_msg = "Clone pending audio packet failed";
+                    av_packet_unref(&pkt);
+                    goto cleanup;
+                }
+                pending_audio_bytes += static_cast<size_t>(std::max(0, pkt.size));
+                pending_audio_packets.emplace_back(cloned_packet);
+            }
             av_packet_unref(&pkt);
+            continue;
+        }
+
+        if (in_stream->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
+            // 非白名单音频保持输入时间基交给 decoder；白名单音频由统一辅助路径 remux。
+            ret = write_audio_packet(&pkt);
+            av_packet_unref(&pkt);
+            if (ret < 0) {
+                goto cleanup;
+            }
             continue;
         }
 
@@ -960,6 +1091,20 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
         }
     }
     // 结束 mux
+
+    // 分片结束时依次排空 decoder、resampler、FIFO 和 AAC encoder。转码器可能补齐最后
+    // 一个 AAC frame，这与 ffmpeg 的分段转码行为一致；所有 packet 仍通过 output_ctx
+    // 交织写入，不能由额外音频线程并发写容器。
+    for (auto& [input_index, transcoder] : audio_transcoders) {
+        std::string audio_error;
+        ret = transcoder->flush(output_ctx, audio_error);
+        if (ret < 0) {
+            err_msg =
+                "Flush audio transcoder failed for stream " + std::to_string(input_index) +
+                ", detail=" + audio_error;
+            goto cleanup;
+        }
+    }
 
     // 写 trailer
     if (bsf) {
