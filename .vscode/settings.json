@@ -2,5 +2,14 @@
 	"explorer.fileNesting.enabled": true,
 	"explorer.fileNesting.patterns": {
 		"CMakeUserPresets.json": "CMakeUserPresets.json.*"
+	},
+	"git.ignoredRepositories": ["build-test/_deps/googletest-src"],
+	"search.exclude": {
+		"**/build/**": true,
+		"**/build-test/**": true
+	},
+	"files.watcherExclude": {
+		"**/build/**": true,
+		"**/build-test/**": true
 	}
 }
