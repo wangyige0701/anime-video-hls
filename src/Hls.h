@@ -118,6 +118,9 @@ private:
 
     int video_stream_index = -1;
     AVRational video_time_base{};
+    // 构造阶段扫描到的最大 pts-dts 差（视频 time_base），即该片源实际的 B 帧重排量。
+    // 只用于分片起点缺失 dts 时的保守定位，不影响分片边界和正常时间戳。
+    int64_t video_reorder_span = 0;
 
     double duration = 0;/** 视频时长（秒） */
 

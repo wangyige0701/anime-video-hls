@@ -8,6 +8,7 @@
 - 分片边界来自视频流的整数 PTS，且始终使用 `video_time_base` 解释；关键帧是可独立解码的分片起点。
 - `Hls::generateSegment()` 每次从 context pool 获取一个独立的 `AVFormatContext`，seek 到目标 PTS 后读取 packet，将主视频和音频写入内存 TS；主视频与音频白名单直接 remux，其他音频在当前 TS Worker 内实时转为 AAC。
 - 主视频和白名单音频的 remux 不解码、不重编码，也不主动重写原始 PTS/DTS，只在写入输出流前用 `av_packet_rescale_ts()` 转换时间基。
+- 写 muxer 前，主视频的 dts 会经过 `src/hls_packet_timing.cpp` 的 `HlsDtsTracker` 做最小修正：只补齐"缺失 dts"和修正"相对已写值回退"的包，正常递增的时间戳原样透传。mpegts 要求同一流 dts 严格递增，回退会被直接拒包。
 - `HlsAudioTranscoder` 为每条非白名单音轨维护 decoder、libswresample、`AVAudioFifo` 与 AAC-LC encoder；它由当前 TS Worker 顺序驱动并写入同一个 muxer，不创建额外音频线程。
 - H.264/H.265 在需要时经过 `h264_mp4toannexb` 或 `hevc_mp4toannexb` BSF，转换为 MPEG-TS 需要的 Annex B 码流；字幕则单独解码并生成 WebVTT 分片。
 - media/subtitle m3u8 共享同一组分片序号和时间范围，TS 使用 `resend_headers` 确保每个分片包含 PAT/PMT 等必要信息，整体仍是连续的 VOD 时间轴。
@@ -161,7 +162,7 @@ Node 图片配置的处理链路固定为：
 
 ## 不要扩大修改范围
 
-本类问题优先处理 `src/Hls.cpp` 和 `src/Hls.h` 的分片预计算、seek 后 packet 过滤、时间戳转封装、TS flags 和 BSF 流程。除非有独立证据，不要同时修改：
+本类问题优先处理 `src/Hls.cpp` 和 `src/Hls.h` 的分片预计算、seek 后 packet 过滤、时间戳转封装、TS flags 和 BSF 流程。分片归属判定与视频 dts 兜底规则集中在 `src/hls_packet_timing.h/.cpp`，新增边界规则改那里并补单测，不要把判断重新散回 `generateSegment()`。除非有独立证据，不要同时修改：
 
 - `src/hls_napi.cpp`、`src/hls_napi.h`
 - `src/hls_task_scheduler.cpp`、`src/hls_task_scheduler.h`
@@ -192,12 +193,23 @@ Node 图片配置的处理链路固定为：
 - 第一个视频关键帧开启分片、视频开始前禁止写音频的逻辑
 - 视频关键帧确认前仅暂存起点后的音频、确认后按原顺序回放以及暂存上限
 - 白名单外音频在同一 TS Worker 内经过 decoder、resampler、FIFO、AAC encoder 并完整 flush 的逻辑
-- PTS/DTS 只做 time_base 转换、不做人工修正的原因
+- PTS/DTS 只做 time_base 转换、不做人工修正的原因，以及缺失 dts 的补齐策略与 skipped 计数的含义
 - BSF send/receive/drain 的 packet 所有权和错误处理
 - `resend_headers` 与连续 VOD 时间轴的关系
 - 字幕从视频 `start_pts/end_pts` 换算时间的逻辑
 
 注释应解释“为什么这样做”，不要只重复代码表面动作。新增日志中的 `actualStartPts`、`targetStartPts`、`startDelta` 等时间字段也要在附近说明单位和诊断目的。
+
+## 原生测试
+
+原生测试只在 `HLS_BUILD_TESTS=ON` 时构建，默认关闭，发布构建与 `build:q` 都不感知。
+
+- 入口：`npm test`（`cmake-test.mjs`）。它在独立的 `build-test/` 目录里 `cmake -G Ninja -DHLS_BUILD_TESTS=ON` 配置、编译并执行 `ctest`，不会碰 `build/`（那里的 `hls.node` 经常被运行中的 Node 进程占用）。`build-test` 已被 Git 忽略。
+- 测试框架是 GoogleTest，由 `FetchContent` 浅克隆拉取（首次 configure 需要网络）；`hls/test/CMakeLists.txt` 定义两个目标。
+- `hls_packet_timing_test`：纯逻辑单测，只编译 `src/hls_packet_timing.cpp`，覆盖分片归属判定和 dts 兜底策略（含真实故障分片的包序列重放）。
+- `hls_media_test`：集成测试，复用 `Hls/HlsAudioTranscoder/HlsImageTrack/FFmpegLog`（不含任何 N-API 模块），对 `test/fixtures/*.mkv` 逐段生成 TS，断言 dts 严格递增、无 `non monotonically increasing dts` / `Timestamps are unset` 日志、解码帧数比例 ≥ 0.9。
+- 样本由 `npm run test:fixtures`（`test/fixtures/generate-fixtures.mjs`）用系统 ffmpeg 现场生成：`open-gop.mkv`（CRA + open GOP + B 帧，可复现本类 dts 问题）与 `closed-gop.mkv`（常规片源基线）。样本体积约 700KiB，已入库；换样本时保持 ≤ 15 秒、≤ 640x360。
+- 新增分片/时间戳规则时，先写或改单测，再改 `Hls.cpp`；涉及 muxer 行为的改动必须让集成测试在全部分片上通过。
 
 ## 验证要求
 
@@ -207,10 +219,11 @@ Node 图片配置的处理链路固定为：
 2. 使用项目现有的 `npm run build:q` 或等价 CMake 构建，确认 C++ 源文件能够编译；若链接阶段因正在运行的 Node 进程占用 `hls.node` 失败，应记录为环境占用问题并在释放文件后重试。
 3. 针对曾出现循环的视频请求连续的 `0.ts`、`1.ts`、`2.ts`、`3.ts`，检查 `actualStartPts`、`targetStartPts`、`startDelta` 是否接近预期。
 4. 同时观察 FFmpeg 是否继续报告 `non monotonically increasing dts`、`pts < dts` 或 `Timestamps are unset`，并优先追查原始 PTS/DTS，而不是恢复全局人工修正。
-5. 音频策略变更后，分别使用白名单和非白名单音频连续生成至少四个 TS；用 `ffprobe` 确认非白名单输出为 AAC、采样率和声道数合理且每段均有音轨，再用 `ffmpeg -map 0:v:0 -map 0:a:0 -f null` 验证连续分片可解码。
-6. 图片构造配置变更后覆盖未传配置的默认路径、合法非默认配置，以及错误类型、非整数/奇数尺寸、JPEG 大于分片、缓存小于分片等拒绝路径；确认无效配置在打开媒体和创建线程前抛出 JavaScript `TypeError`。
-7. 图片轨道变更后使用 hls.js 1.7 parser 确认 master 被识别为 `imageCodec=mjpg`；用 `ffprobe` 检查 `init.mp4 + N.m4s` 的分辨率等于本次构造配置，codec 为 `mjpg`、仅含单个 key sample，并确认 `mdat` 是完整 JPEG。
-8. 至少连续请求两个图片分片，确认每个完整 `.m4s` 不超过 `imageMaxSegmentBytes`、PTS 对应各自 `start_pts`，缓存总量遵守 `imageMaxCacheBytes`，并验证 GPU 可用和软件 fallback 两条路径不会改变 TS 输出。
+5. 分片时间戳或 muxer 写入路径变更后执行 `npm test`：单测覆盖规则，集成测试在 open GOP / closed GOP 样本上校验每段 dts 严格递增且可解码。
+6. 音频策略变更后，分别使用白名单和非白名单音频连续生成至少四个 TS；用 `ffprobe` 确认非白名单输出为 AAC、采样率和声道数合理且每段均有音轨，再用 `ffmpeg -map 0:v:0 -map 0:a:0 -f null` 验证连续分片可解码。
+7. 图片构造配置变更后覆盖未传配置的默认路径、合法非默认配置，以及错误类型、非整数/奇数尺寸、JPEG 大于分片、缓存小于分片等拒绝路径；确认无效配置在打开媒体和创建线程前抛出 JavaScript `TypeError`。
+8. 图片轨道变更后使用 hls.js 1.7 parser 确认 master 被识别为 `imageCodec=mjpg`；用 `ffprobe` 检查 `init.mp4 + N.m4s` 的分辨率等于本次构造配置，codec 为 `mjpg`、仅含单个 key sample，并确认 `mdat` 是完整 JPEG。
+9. 至少连续请求两个图片分片，确认每个完整 `.m4s` 不超过 `imageMaxSegmentBytes`、PTS 对应各自 `start_pts`，缓存总量遵守 `imageMaxCacheBytes`，并验证 GPU 可用和软件 fallback 两条路径不会改变 TS 输出。
 
 ## N-API 参数与资源限制
 
@@ -237,6 +250,13 @@ Hls 构造阶段若图片轨道初始化失败，主动关闭已放入 context p
 ## TS 时间戳约束
 
 主视频和白名单音频的 TS remux 只执行 `av_packet_rescale_ts()`；PTS/DTS 原样保留，不强制 DTS <= PTS，不做人工重排或修正。B-frame 的 `PTS != DTS` 或 `PTS < DTS` 属于允许输入。非白名单音频的时间戳由 `HlsAudioTranscoder` 按音频输入流、AAC encoder 和输出流各自的 time base 分阶段转换，不适用“原 packet 时间戳原样保留”的 remux 约束。
+
+唯一例外是**主视频 dts 的缺失补齐**，由 `HlsDtsTracker`（`src/hls_packet_timing.h/.cpp`）负责：
+
+- mkv 等容器不存 DTS，seek 后 demuxer 没有前序 packet 可用，分片首帧的 `dts` 会是 `AV_NOPTS_VALUE`；muxer 会按 pts 反推一个偏大的值，随后恢复的真实 dts 就变成“非单调”，被 mpegts 直接 `EINVAL` 拒包。
+- 缺失 dts 的处理：分片首帧按 `video_reorder_span + 一帧`（构造扫描统计的该片源最大 pts-dts 差）保守提前，首段起点钳到 0；其后仍缺失的包只前进 1 个 tick，尽量给真实 dts 留空档。
+- 真实 dts 回退的处理：抬到 `last_dts + 1`，绝不丢帧；只有当 PTS 已经落在已写时间轴之内、又找不到既不回退也不超过 PTS 的 dts 时才跳过该包（`skipped` 计数），正常片源不会触发。
+- 修正/跳过次数会以 debug 日志输出；正常片源恒为 0。**不要**据此改写正常递增的 PTS/DTS，也不要用全局修正掩盖 B-frame 的合法重排。
 
 ## 预热与懒加载边界
 

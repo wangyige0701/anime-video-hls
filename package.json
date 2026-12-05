@@ -7,7 +7,8 @@
 		"init:local": "node init-local-config.js",
 		"build": "node cmake-build.js",
 		"build:q": "node cmake-build.js --quick",
-		"test": "echo \"Error: no test specified\" && exit 1"
+		"test": "node cmake-test.mjs",
+		"test:fixtures": "node test/fixtures/generate-fixtures.mjs"
 	},
 	"keywords": [],
 	"author": "",

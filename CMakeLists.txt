@@ -45,6 +45,7 @@ add_library(hls SHARED
     src/Hls.cpp
     src/HlsAudioTranscoder.cpp
     src/FFmpegLog.cpp
+    src/hls_packet_timing.cpp
     src/hls_napi.cpp
     src/hls_napi_options.cpp
     src/hls_task_scheduler.cpp
@@ -83,4 +84,25 @@ add_custom_command(TARGET hls POST_BUILD
     "${FFMPEG_ROOT}/bin"
     $<TARGET_FILE_DIR:hls>
 )
+
+# =========================
+# 原生测试（默认关闭，不进入发布构建）
+# =========================
+# 单测/集成测试需要 GoogleTest，configure 阶段会从 GitHub 拉取（浅克隆）。
+# 发布构建不打开这个开关，因此 `npm run build` / `build:q` 不受影响。
+option(HLS_BUILD_TESTS "Build native unit/integration tests (requires network for GoogleTest)" OFF)
+if(HLS_BUILD_TESTS)
+    enable_testing()
+
+    include(FetchContent)
+    FetchContent_Declare(
+        googletest
+        GIT_REPOSITORY https://github.com/google/googletest.git
+        GIT_TAG v1.17.0
+        GIT_SHALLOW TRUE
+    )
+    FetchContent_MakeAvailable(googletest)
+
+    add_subdirectory(test)
+endif()
 

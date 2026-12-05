@@ -4,8 +4,13 @@
 #include <HlsAudioTranscoder.h>
 #include <HlsImageTrack.h>
 #include <FFmpegLog.h>
+#include <hls_packet_timing.h>
 
 namespace {
+
+    // hls_packet_timing 刻意不依赖 FFmpeg，用独立的哨兵值表示"没有时间戳"。
+    // 这里在编译期确认它与 FFmpeg 的 AV_NOPTS_VALUE 完全一致，避免两边悄悄跑偏。
+    static_assert(kHlsNoPts == AV_NOPTS_VALUE, "kHlsNoPts must match AV_NOPTS_VALUE");
 
     // FFmpeg 的很多 API 返回负数错误码；av_strerror 可以把它转成人能看懂的错误文本。
     std::string ffError(int ret) {
@@ -96,6 +101,45 @@ namespace {
     };
 
     using PacketPtr = std::unique_ptr<AVPacket, PacketDeleter>;
+
+    // 把 bitstream filter 内部已经可取的 packet 全部取出并写入 muxer。
+    //
+    // bsf 采用"送入 packet -> 取出 packet"的模型，一个输入可能产生零个或多个输出；
+    // 这里的返回值必须被调用方检查：以前写失败只 break 出循环，坏分片会带着缺失的
+    // 参考帧正常返回，前端看到的就是整段花屏。
+    //
+    // @param pkt 复用的 packet 容器；send 成功时所有权已转移给 bsf，这里只接收输出。
+    // @param out_index 主视频在输出容器中的流序号。
+    // @param err_msg 失败时写入可读原因，由 generateSegment 的 cleanup 统一记录。
+    // @return 0 表示当前没有更多输出（EAGAIN/EOF 都算正常结束），<0 为 FFmpeg 错误码。
+    int drainBitstreamFilter(
+        AVBSFContext* bsf,
+        AVFormatContext* output_ctx,
+        AVPacket& pkt,
+        int out_index,
+        std::string& err_msg
+    ) {
+        while (true) {
+            const int receive_ret = av_bsf_receive_packet(bsf, &pkt);
+            if (receive_ret == AVERROR(EAGAIN) || receive_ret == AVERROR_EOF) {
+                return 0;
+            }
+            if (receive_ret < 0) {
+                err_msg = "Receive packet from bitstream filter failed: " + ffError(receive_ret);
+                return receive_ret;
+            }
+
+            // 输出流的 time_base 与输入一致，这里只改流序号和 pos，不再调整时间戳。
+            pkt.stream_index = out_index;
+            pkt.pos = -1;
+            const int write_ret = av_interleaved_write_frame(output_ctx, &pkt);
+            av_packet_unref(&pkt);
+            if (write_ret < 0) {
+                err_msg = "Write video packet failed: " + ffError(write_ret);
+                return write_ret;
+            }
+        }
+    }
 
 }
 
@@ -311,6 +355,16 @@ Hls::Hls(
         }
 
         last_video_pts = pkt.pts;
+
+        // 记录全片最大的 pts-dts 差，也就是这条流实际使用的重排量（B 帧深度）。
+        // generateSegment 在分片起点拿不到 dts 时，用它给首帧定位一个足够保守的 dts；
+        // 这里只是统计源文件特征，不参与分片边界计算，也不修改任何时间戳。
+        if (pkt.dts != AV_NOPTS_VALUE && pkt.pts > pkt.dts) {
+            const int64_t reorder_span = pkt.pts - pkt.dts;
+            if (reorder_span > video_reorder_span) {
+                video_reorder_span = reorder_span;
+            }
+        }
 
         // HLS 分片最好从关键帧开始，否则播放器解码一个新 ts 时可能缺少参考帧而花屏或黑屏。
         if (!(pkt.flags & AV_PKT_FLAG_KEY)) {
@@ -720,6 +774,11 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
     // 获取内存 buffer
     uint8_t* buffer = nullptr;
     AVDictionary* opts = nullptr;
+    // 视频 dts 兜底状态：必须在任何 goto cleanup 之前构造，避免跳转跨过初始化。
+    // 具体参数（帧时长、重排量）在写完容器头之后按输出流 time_base 填写。
+    HlsDtsTracker video_dts_tracker;
+    int repaired_dts_count = 0;
+    int skipped_dts_count = 0;
 
     HlsSegment& seg = segments[index];
     int64_t start_pts = seg.start_pts;
@@ -921,6 +980,31 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
     av_dict_free(&opts);
     log("debug", "MPEG-TS header written for segment " + std::to_string(index));
 
+    // 视频 dts 兜底状态的参数：写容器头之后输出流 time_base 才固定（mpegts 为 1/90000）。
+    {
+        AVStream* video_in_stream = input_ctx->streams[video_stream_index];
+        AVStream* video_out_stream = output_ctx->streams[stream_map[video_stream_index]];
+        int64_t frame_step = 1;
+        AVRational frame_rate = av_guess_frame_rate(input_ctx, video_in_stream, nullptr);
+        if (frame_rate.num > 0 && frame_rate.den > 0) {
+            frame_step = std::max<int64_t>(
+                1,
+                av_rescale_q(1, av_inv_q(frame_rate), video_out_stream->time_base)
+            );
+        }
+        video_dts_tracker.frame_step = frame_step;
+        // 用构造阶段统计到的真实重排量给缺失 dts 的首帧定位：再多留一帧余量，
+        // 保证它一定小于后面恢复出来的真实 dts。video_delay 只在统计不到时兜底。
+        const int reorder_frames = std::max(0, video_in_stream->codecpar->video_delay);
+        const int64_t observed_span = av_rescale_q(
+            video_reorder_span,
+            video_time_base,
+            video_out_stream->time_base
+        );
+        video_dts_tracker.reorder_margin =
+            std::max<int64_t>(observed_span + frame_step, frame_step * (reorder_frames + 1));
+    }
+
     try {
         bool has_bsf = setupBitstreamFilter(
             input_ctx->streams[video_stream_index]->codecpar->codec_id,
@@ -952,30 +1036,29 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
         AVStream* out_stream = output_ctx->streams[stream_map[in_index]];
 
         if (in_index == video_stream_index) {
-            if (pkt.pts == AV_NOPTS_VALUE) {
-                av_packet_unref(&pkt);
-                continue;
-            }
+            // 分片归属规则集中在 hlsClassifyVideoFrame，便于单元测试覆盖边界。
+            const HlsVideoFrameAction frame_action = hlsClassifyVideoFrame(
+                pkt.pts,
+                (pkt.flags & AV_PKT_FLAG_KEY) != 0,
+                start_pts,
+                end_pts,
+                video_started
+            );
 
-            if (pkt.pts >= end_pts) {
+            if (frame_action == HlsVideoFrameAction::NextSegment) {
                 // 一旦大于或等于分片结束时间，就停止读取，因为此时已经属于下一个分片。
                 // 这样可以确保每个分片只包含当前分片的时间范围内的数据。
                 av_packet_unref(&pkt);
                 break;
             }
 
-            if (!video_started) {
-                // 向后查找可能定位到目标时间点之前的关键帧。
-                if (pkt.pts < start_pts) {
-                    av_packet_unref(&pkt);
-                    continue;
-                }
+            if (frame_action != HlsVideoFrameAction::StartSegment &&
+                frame_action != HlsVideoFrameAction::Write) {
+                av_packet_unref(&pkt);
+                continue;
+            }
 
-                if (!(pkt.flags & AV_PKT_FLAG_KEY)) {
-                    av_packet_unref(&pkt);
-                    continue;
-                }
-
+            if (frame_action == HlsVideoFrameAction::StartSegment) {
                 video_started = true;
                 const double delta =
                     (pkt.pts - start_pts) *
@@ -1050,44 +1133,84 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
         // packet 的 PTS/DTS 从所属输入流 time_base 转到输出流 time_base；不是统一按视频 time_base 解释音频。
         // 仅换算计时单位，保留输入时间戳关系和缺失标记；不能为满足 DTS <= PTS 而人为重排或抬高时间戳。
         // B-frame 的显示/解码顺序可能不同；遇到 muxer 报错应追查原始时间戳，而不是在此全局修正。
+        // 唯一例外是"缺失/回退"的 dts 兜底，见下面 HlsDtsTracker 的说明。
         av_packet_rescale_ts(&pkt, in_stream->time_base, out_stream->time_base);
 
         pkt.stream_index = stream_map[in_index];
 
         pkt.pos = -1;
 
+        // 主视频的 dts 只补齐缺失值、修正回退值，正常递增的时间戳原样通过；
+        // 音频链不经过这里：白名单音频保持原 remux 行为，转码音频由 HlsAudioTranscoder 自己排时间戳。
+        if (in_index == video_stream_index) {
+            if (pkt.duration > 0) {
+                // 一帧时长（输出 time_base），作为缺失 dts 的定位步进。
+                video_dts_tracker.frame_step = pkt.duration;
+            }
+            bool dts_repaired = false;
+            bool dts_skip = false;
+            const int64_t resolved_dts =
+                video_dts_tracker.resolve(pkt.pts, pkt.dts, &dts_repaired, &dts_skip);
+            if (dts_skip) {
+                // 该帧的 PTS 已经在已写时间轴之内，且无法给出合法 dts；丢弃并计数，
+                // 不让单帧异常拖垮整个分片（正常片源不会走到这里）。
+                ++skipped_dts_count;
+                av_packet_unref(&pkt);
+                continue;
+            }
+            if (dts_repaired) {
+                pkt.dts = resolved_dts;
+                ++repaired_dts_count;
+            }
+        }
+
         if (bsf && in_index == video_stream_index) {
             // bsf 使用“送入 packet -> 取出 packet”的模型。
             // 送进去后，packet 可能被 bsf 接管、改写或延迟输出，所以不要按普通路径重复写入。
             int bsf_ret = av_bsf_send_packet(bsf, &pkt);
+            if (bsf_ret == AVERROR(EAGAIN)) {
+                // 过滤器里还有没取出的输出（正常流程每轮都会 drain 干净）。
+                // 先把输出排空再重试一次，绝不沿用以前"直接丢包"的处理。
+                ret = drainBitstreamFilter(
+                    bsf,
+                    output_ctx,
+                    pkt,
+                    stream_map[video_stream_index],
+                    err_msg
+                );
+                if (ret < 0) {
+                    goto cleanup;
+                }
+                bsf_ret = av_bsf_send_packet(bsf, &pkt);
+            }
             if (bsf_ret < 0) {
                 av_packet_unref(&pkt);
-                continue;
+                ret = bsf_ret;
+                err_msg = "Send video packet to bitstream filter failed: " + ffError(bsf_ret);
+                goto cleanup;
             }
 
-            while (true) {
-                bsf_ret = av_bsf_receive_packet(bsf, &pkt);
-                if (bsf_ret == AVERROR(EAGAIN) || bsf_ret == AVERROR_EOF) {
-                    break;
-                }
-                if (bsf_ret < 0) {
-                    av_packet_unref(&pkt);
-                    break;
-                }
-
-                pkt.stream_index = stream_map[video_stream_index];
-                if (av_interleaved_write_frame(output_ctx, &pkt) < 0) {
-                    av_packet_unref(&pkt);
-                    break;
-                }
-                av_packet_unref(&pkt);
+            ret = drainBitstreamFilter(
+                bsf,
+                output_ctx,
+                pkt,
+                stream_map[video_stream_index],
+                err_msg
+            );
+            if (ret < 0) {
+                goto cleanup;
             }
         } else {
-            if (av_interleaved_write_frame(output_ctx, &pkt) < 0) {
-                av_packet_unref(&pkt);
-                break;
-            }
+            const int write_ret = av_interleaved_write_frame(output_ctx, &pkt);
             av_packet_unref(&pkt);
+            if (write_ret < 0) {
+                // 写失败必须上报：丢失的 packet 可能是整个 GOP 的参考帧。
+                ret = write_ret;
+                err_msg =
+                    "Write packet failed for stream " + std::to_string(in_index) +
+                    ": " + ffError(write_ret);
+                goto cleanup;
+            }
         }
     }
     // 结束 mux
@@ -1112,29 +1235,36 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
         // 有些过滤器会暂存数据等待上下文，不 drain 可能导致最后几个 packet 没被写进 ts。
         log("debug", "Draining bitstream filter for segment " + std::to_string(index));
         int bsf_ret = av_bsf_send_packet(bsf, nullptr);
-        if (bsf_ret >= 0) {
-            while (true) {
-                bsf_ret = av_bsf_receive_packet(bsf, &pkt);
-                if (bsf_ret == AVERROR(EAGAIN) || bsf_ret == AVERROR_EOF) {
-                    break;
-                }
-                if (bsf_ret < 0) {
-                    break;
-                }
-
-                pkt.stream_index = stream_map[video_stream_index];
-                if (av_interleaved_write_frame(output_ctx, &pkt) < 0) {
-                    av_packet_unref(&pkt);
-                    break;
-                }
-                av_packet_unref(&pkt);
-            }
+        if (bsf_ret < 0 && bsf_ret != AVERROR_EOF) {
+            ret = bsf_ret;
+            err_msg = "Drain bitstream filter failed: " + ffError(bsf_ret);
+            goto cleanup;
+        }
+        ret = drainBitstreamFilter(
+            bsf,
+            output_ctx,
+            pkt,
+            stream_map[video_stream_index],
+            err_msg
+        );
+        if (ret < 0) {
+            goto cleanup;
         }
     }
 
     if ((ret = av_write_trailer(output_ctx)) < 0) {
         err_msg = "Write trailer failed: " + std::to_string(ret);
         goto cleanup;
+    }
+
+    if (repaired_dts_count > 0 || skipped_dts_count > 0) {
+        // 只统计修正/跳过次数，便于发现同类片源；正常片源这里恒为 0。
+        log(
+            "debug",
+            "Segment " + std::to_string(index) +
+                " repaired video dts packets=" + std::to_string(repaired_dts_count) +
+                ", skipped=" + std::to_string(skipped_dts_count)
+        );
     }
 
     if (pb) {
@@ -1154,6 +1284,8 @@ cleanup:
     if (ret < 0 && !err_msg.empty()) {
         log("error", err_msg + ": " + ffError(ret));
     }
+    // 失败路径可能停在持有 packet 引用的位置，这里统一归还，避免数据泄漏。
+    av_packet_unref(&pkt);
     if (bsf) {
         av_bsf_free(&bsf);
     }
