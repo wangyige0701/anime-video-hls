@@ -215,13 +215,23 @@ Node 图片配置的处理链路固定为：
 
 ## 验证要求
 
+### 验证范围
+
+按改动面选择验证项，不要每次改动都跑 `npm test` 全量：它会重新配置、编译两个目标并跑完全部用例，开销明显大于改动本身。
+
+- 只改 `hls_packet_timing`（分片归属、dts 兜底）：直接运行 `.\build-test\test\hls_packet_timing_test.exe`，耗时不到 0.1 秒。
+- 只改 remux、分片、BSF、音频或图片链路：`ctest --test-dir build-test -R hls_media --output-on-failure`。
+- 改动落在被两个目标共同依赖的文件（`Hls.cpp`、`Hls.h`、`hls_packet_timing.*`），或修改 `test/CMakeLists.txt`、`cmake-test.mjs` 时，才执行完整 `npm test`。
+- 只改注释、文档或格式化：执行 `git diff --check`；需要确认能编译时跑 `npm run build:q`，不必跑测试。
+- 例外：首次克隆、清理过 `build-test/`、或需要重新生成测试源码的编译数据库时，仍要跑一次 `npm test`。
+
 修改后至少执行：
 
 1. `git diff --check`，确认没有空白和补丁格式问题。
 2. 使用项目现有的 `npm run build:q` 或等价 CMake 构建，确认 C++ 源文件能够编译；若链接阶段因正在运行的 Node 进程占用 `hls.node` 失败，应记录为环境占用问题并在释放文件后重试。
 3. 针对曾出现循环的视频请求连续的 `0.ts`、`1.ts`、`2.ts`、`3.ts`，检查 `actualStartPts`、`targetStartPts`、`startDelta` 是否接近预期。
 4. 同时观察 FFmpeg 是否继续报告 `non monotonically increasing dts`、`pts < dts` 或 `Timestamps are unset`，并优先追查原始 PTS/DTS，而不是恢复全局人工修正。
-5. 分片时间戳或 muxer 写入路径变更后执行 `npm test`：单测覆盖规则，集成测试在 open GOP / closed GOP 样本上校验每段 dts 严格递增且可解码。
+5. 分片时间戳或 muxer 写入路径变更后，按「验证范围」跑受影响的目标：单测覆盖规则，集成测试在 open GOP / closed GOP 样本上校验每段 dts 严格递增且可解码；只有跨目标改动才跑完整 `npm test`。
 6. 音频策略变更后，分别使用白名单和非白名单音频连续生成至少四个 TS；用 `ffprobe` 确认非白名单输出为 AAC、采样率和声道数合理且每段均有音轨，再用 `ffmpeg -map 0:v:0 -map 0:a:0 -f null` 验证连续分片可解码。
 7. 图片构造配置变更后覆盖未传配置的默认路径、合法非默认配置，以及错误类型、非整数/奇数尺寸、JPEG 大于分片、缓存小于分片等拒绝路径；确认无效配置在打开媒体和创建线程前抛出 JavaScript `TypeError`。
 8. 图片轨道变更后使用 hls.js 1.7 parser 确认 master 被识别为 `imageCodec=mjpg`；用 `ffprobe` 检查 `init.mp4 + N.m4s` 的分辨率等于本次构造配置，codec 为 `mjpg`、仅含单个 key sample，并确认 `mdat` 是完整 JPEG。
