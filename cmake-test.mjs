@@ -45,6 +45,9 @@ const configureArgs = [
 	'-DCMAKE_BUILD_TYPE=Release',
 	`-DFFMPEG_ROOT=${ffmpegRoot}`,
 	'-DHLS_BUILD_TESTS=ON',
+	// 生成编译数据库：.vscode/c_cpp_properties.json 会同时读取 build 与 build-test 两个库，
+	// 否则 test/ 下的源码不在任何已知库里，编辑器解析不了 FFmpeg / gtest 头文件。
+	'-DCMAKE_EXPORT_COMPILE_COMMANDS=ON',
 ];
 
 const cc = process.env.CC || preset.CMAKE_C_COMPILER;

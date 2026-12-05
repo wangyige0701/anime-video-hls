@@ -147,7 +147,8 @@ Node 图片配置的处理链路固定为：
 - `CMakeUserPresets.json.example` 提交个人配置模板，包含继承公共配置的 `local` configure/build presets。`init-local-config.js`（`npm run init:local`）独立于依赖安装创建被 Git 忽略的 `CMakeUserPresets.json`，已有文件或并发创建时不覆盖；其他读写错误以非零退出码报告。环境变量 `FFMPEG_ROOT`、`CC`、`CXX`、`CMAKE_MAKE_PROGRAM` 仅用于首次填充，未提供的字段保留模板默认值。
 - 个人配置维护 `FFMPEG_ROOT` 和 C/C++ 编译器路径；编译器默认从 `PATH` 解析，字段只接受可执行文件名称或路径，不接受附带参数的命令字符串。模板省略 `CMAKE_MAKE_PROGRAM`，由 CMake 查找 Ninja；如通过个人配置或初始化环境变量显式设置，必须指向 Ninja，不能指向 Make。旧个人配置中的 Make 路径需手动移除后完整构建，初始化脚本不自动迁移已有文件。个人配置不得覆盖固定的 `build` 输出目录。`CMakeLists.txt` 将 `FFMPEG_ROOT` 声明为不强制覆盖的 `CACHE PATH`，配置阶段拒绝空路径、缺失的 `include/lib/bin` 目录及缺失的 `libavformat/avformat.h`。
 - `cmake-build.js` 在清理前检查个人配置存在；完整构建清理项目内 `build`，快速构建保留对象文件，两者均通过 `cmake --preset local` 重新配置，然后只构建一次 `local` build preset。快速构建支持首次配置；更换编译器或生成器必须完整构建。显式 `CMAKE_BUILD_CONFIG` 环境变量覆盖本次配置的 `CMAKE_BUILD_TYPE`，否则遵循 preset。
-- `.vscode/c_cpp_properties.json` 引用 `build/compile_commands.json` 获取实际编译器、include、宏与 C++ 标准，不维护个人路径；未生成编译数据库时使用项目相对路径和 C++17 作为基础兜底。
+- `.vscode/c_cpp_properties.json` 同时引用 `build/compile_commands.json` 与 `build-test/compile_commands.json`（cpptools 支持数组并逐文件匹配）获取实际编译器、include、宏与 C++ 标准，不维护个人路径；未生成编译数据库时使用项目相对路径和 C++17 作为基础兜底。
+- `build-test` 的编译数据库由 `npm test` 生成（`-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`）。**`test/` 下的源码只出现在这个库里**：`build` 只编译发布目标，所以没有它编辑器解析不了 test 源码里的 FFmpeg / gtest 头文件。首次克隆后跑一次 `npm test` 即可；不要为了 IDE 把测试源码挪进 `src/`，也不要在 `c_cpp_properties.json` 里写 FFmpeg SDK 的绝对路径。
 - `package.json` 的 `i` 为 `pnpm --dir . install --ignore-workspace`；在本目录执行 `npm run i` 使用本项目的锁文件与依赖目录，不参与父目录 pnpm workspace，也不调用父目录安装脚本。若生成本地 `.pnpm-store`，该缓存目录由 Git 忽略。`npm i` 不等于执行这个自定义脚本，不要混用说明。
 - 配置流程验证包括 `git diff --check`、preset 列举及 `npm run build:q`；验证初始化缺省/环境填充/重复执行、缺失本地文件提示、无效 SDK 拒绝、编译数据库生成与 Git 忽略。纯构建配置调整不改变 TS、字幕和图片接口；媒体回归仍按实际涉及的功能执行。
 
@@ -205,6 +206,7 @@ Node 图片配置的处理链路固定为：
 原生测试只在 `HLS_BUILD_TESTS=ON` 时构建，默认关闭，发布构建与 `build:q` 都不感知。
 
 - 入口：`npm test`（`cmake-test.mjs`）。它在独立的 `build-test/` 目录里 `cmake -G Ninja -DHLS_BUILD_TESTS=ON` 配置、编译并执行 `ctest`，不会碰 `build/`（那里的 `hls.node` 经常被运行中的 Node 进程占用）。`build-test` 已被 Git 忽略。
+- 同一次 configure 会导出 `build-test/compile_commands.json`，供 `.vscode/c_cpp_properties.json` 解析 `test/` 下的源码；跑过一次 `npm test` 后编辑器才有测试源码的 IntelliSense。
 - 测试框架是 GoogleTest，由 `FetchContent` 浅克隆拉取（首次 configure 需要网络）；`hls/test/CMakeLists.txt` 定义两个目标。
 - `hls_packet_timing_test`：纯逻辑单测，只编译 `src/hls_packet_timing.cpp`，覆盖分片归属判定和 dts 兜底策略（含真实故障分片的包序列重放）。
 - `hls_media_test`：集成测试，复用 `Hls/HlsAudioTranscoder/HlsImageTrack/FFmpegLog`（不含任何 N-API 模块），对 `test/fixtures/*.mkv` 逐段生成 TS，断言 dts 严格递增、无 `non monotonically increasing dts` / `Timestamps are unset` 日志、解码帧数比例 ≥ 0.9。
