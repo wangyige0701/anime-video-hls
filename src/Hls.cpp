@@ -657,29 +657,36 @@ std::vector<uint8_t> Hls::media_m3u8() {
     return m3u8_cache;
 }
 
-std::vector<uint8_t> Hls::ts(int index) {
+Hls::ActiveTsGuard::ActiveTsGuard(Hls& owner) : owner(owner) {
+    std::lock_guard<std::mutex> lock(owner.ctx_pool_mutex);
+    // 关停判定和计数递增必须在同一临界区，否则可能在判定通过后被 ~Hls() 抢先开始等待。
+    active = !owner.shutting_down;
+    if (active) {
+        ++owner.active_ts_count;
+    }
+}
+
+Hls::ActiveTsGuard::~ActiveTsGuard() {
+    if (!active) {
+        return;
+    }
     {
-        std::lock_guard<std::mutex> lock(ctx_pool_mutex);
-        if (shutting_down) {
-            return {};
-        }
-        active_ts_count++;
+        std::lock_guard<std::mutex> lock(owner.ctx_pool_mutex);
+        --owner.active_ts_count;
+    }
+    // 唤醒放在锁外：等待方需要重新获得 mutex 才能从 wait 返回，锁内 notify 会让它多阻塞一轮。
+    owner.active_ts_cv.notify_all();
+}
+
+std::vector<uint8_t> Hls::ts(int index) {
+    // 构造即登记活跃分片，析构时归还；关停期间不登记，直接返回空数据。
+    // generateSegment 的每条出口（正常返回、提前返回、异常）都由守卫统一收尾。
+    ActiveTsGuard guard(*this);
+    if (!guard.isActive()) {
+        return {};
     }
 
-    auto complete = [this] {
-        std::lock_guard<std::mutex> lock(ctx_pool_mutex);
-        active_ts_count--;
-        active_ts_cv.notify_all();
-        };
-
-    try {
-        std::vector<uint8_t> result = generateSegment(index);
-        complete();
-        return result;
-    } catch (...) {
-        complete();
-        throw;
-    }
+    return generateSegment(index);
 }
 
 std::vector<uint8_t> Hls::subtitle_m3u8(int stream_index) {

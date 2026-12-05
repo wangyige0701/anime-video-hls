@@ -17,11 +17,13 @@ extern "C" {
 }
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -291,5 +293,60 @@ TEST(HlsMedia, GeneratedSegmentsHaveMonotonicDtsAndDecode) {
         EXPECT_GT(total_packets, 0);
         EXPECT_GE(static_cast<double>(total_frames) / total_packets, kMinDecodeRatio)
             << "fixture " << path << " decoded " << total_frames << "/" << total_packets;
+    }
+}
+
+// 并发调用 ts() 后正常析构：验证活跃分片计数的登记与归还始终配对。
+// 池大小设为 2 而线程数为 4，强制部分线程在 acquireCtx 上排队，覆盖等待路径。
+// 若任何一条出口漏减计数，Hls 析构会卡在 active_ts_cv 上，由 ctest 的 TIMEOUT 判为失败。
+TEST(HlsMedia, ConcurrentTsKeepsActiveCountBalanced) {
+    const std::vector<std::string> fixtures = listFixtures();
+    if (fixtures.empty()) {
+        GTEST_SKIP() << "no fixture in " << HLS_TEST_FIXTURE_DIR
+                     << "; run `npm run test:fixtures` first";
+    }
+
+    initFFmpegLogging();
+    LogSink sink;
+
+    {
+        Hls hls(
+            fixtures.front(),
+            4,
+            "media",
+            "subtitle",
+            [&sink](const std::string& level, const std::string& message) {
+                sink.push(level, message);
+            },
+            2
+        );
+
+        ASSERT_GT(hls.size(), 1);
+        const int segment_count = hls.size();
+        constexpr int kThreads = 4;
+
+        std::atomic<int> empty_results{0};
+        std::vector<std::thread> workers;
+        workers.reserve(kThreads);
+        for (int thread_index = 0; thread_index < kThreads; ++thread_index) {
+            workers.emplace_back([&hls, &empty_results, segment_count, thread_index] {
+                // 每个线程从不同索引起步，让请求在时间轴上错开，覆盖池的借还交错。
+                for (int round = 0; round < 2; ++round) {
+                    for (int offset = 0; offset < segment_count; ++offset) {
+                        const int index = (thread_index + offset + round) % segment_count;
+                        if (hls.ts(index).empty()) {
+                            ++empty_results;
+                        }
+                    }
+                }
+            });
+        }
+        for (std::thread& worker : workers) {
+            worker.join();
+        }
+
+        EXPECT_EQ(empty_results.load(), 0);
+        // 全部线程结束后池和计数都应回到可用状态，再取一次仍能正常产出。
+        EXPECT_FALSE(hls.ts(0).empty());
     }
 }

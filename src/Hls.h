@@ -160,4 +160,26 @@ private:
 
     AVFormatContext* acquireCtx();
     void releaseCtx(AVFormatContext* ctx);
+
+    // 活跃分片计数守卫：构造即登记，析构即归还。
+    //
+    // 手写 try/catch 配对时，任何新增的提前 return 都会漏减计数，而症状是 ~Hls()
+    // 永远等不到 active_ts_count == 0（进程退不出去），很难定位。
+    // 用守卫后，正常返回、提前返回和异常展开都由析构统一归还。
+    //
+    // 关停期间不登记计数：isActive() 为 false 表示本次调用应直接返回空数据。
+    class ActiveTsGuard {
+    public:
+        explicit ActiveTsGuard(Hls& owner);
+        ~ActiveTsGuard();
+
+        ActiveTsGuard(const ActiveTsGuard&) = delete;
+        ActiveTsGuard& operator=(const ActiveTsGuard&) = delete;
+
+        bool isActive() const { return active; }
+
+    private:
+        Hls& owner;
+        bool active = false;
+    };
 };

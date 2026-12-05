@@ -44,3 +44,5 @@ add_custom_command(TARGET hls_media_test POST_BUILD
     $<TARGET_FILE_DIR:hls_media_test>
 )
 add_test(NAME hls_media COMMAND hls_media_test)
+# 并发用例会在计数漏减时阻塞在析构里的 active_ts_cv 上；用超时把"挂起"变成明确的失败。
+set_tests_properties(hls_media PROPERTIES TIMEOUT 120)
