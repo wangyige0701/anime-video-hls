@@ -29,10 +29,12 @@ inline constexpr int64_t kHlsNoPts = INT64_MIN;
 /**
  * 判断一个视频 packet 在当前分片中的处理方式。
  *
- * 判定顺序与既有实现严格保持一致，唯一新增的是"起点确认之后仍然检查 PTS 下界"的语义说明：
- * open GOP 片源的关键帧（CRA）在解码顺序上先于它自己的前导帧（RASL），
- * 这些前导帧的 PTS 会小于 start_pts，但仍应写入当前分片——它们正好补上上一分片
- * 结尾与当前分片起点之间的显示空缺，且 dts 冲突已由 HlsDtsTracker 处理。
+ * 判定顺序就是分片归属规则：先看有没有 PTS，再看是否越过 end_pts，最后在起点确认前
+ * 依次丢弃起点之前的包和非关键帧；起点之后遇到的第一个关键帧才是 StartSegment。
+ *
+ * 起点确认之后不再检查 PTS 下界：open GOP 片源的关键帧（CRA）在解码顺序上先于它自己的
+ * 前导帧（RASL），这些前导帧的 PTS 小于 start_pts，但仍应写入当前分片——它们补上上一
+ * 分片结尾与当前分片起点之间的显示空缺，dts 冲突已由 HlsDtsTracker 处理。
  *
  * @param pts 视频流 time_base 下的显示时间戳，可能缺失。
  * @param key 该 packet 是否带关键帧标记。
@@ -51,9 +53,9 @@ HlsVideoFrameAction hlsClassifyVideoFrame(
 /**
  * 视频 dts 兜底状态机。
  *
- * MPEG-TS muxer 要求同一流 dts 严格递增，遇到回退直接返回 EINVAL 并拒包。
- * generateSegment 以前把这个错误连同 packet 一起丢掉，于是分片里少了一个参考帧，
- * 整个 GOP 解码成噪点（open GOP 片源尤其明显：2 分 33 秒起整段花屏就是这么来的）。
+ * MPEG-TS muxer 要求同一流 dts 严格递增，回退或重复会直接返回 EINVAL 并拒收该 packet。
+ * 被拒收的 packet 不会向上报告错误，只是从输出里消失；如果它是后续帧的参考帧，
+ * 该分片内整个 GOP 都无法正确解码，表现为一段画面异常，直到下一个随机访问点才恢复。
  *
  * 本结构只修复"缺失"和"回退"两种异常 dts，正常递增的时间戳原样返回，
  * 因此对 H.264 / HEVC / MPEG-2 等常见 remux 路径没有任何行为变化。

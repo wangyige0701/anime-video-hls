@@ -1,8 +1,8 @@
 // hls_packet_timing_test.cpp
 //
 // 覆盖分片边界判定与视频 dts 兜底策略。
-// 用例里的时间戳取自真实故障片源（open GOP、关键帧间隔 10.427s、mkv time_base=1/1000），
-// 用表驱动方式重放，不依赖完整视频文件。
+// 用例里的时间戳取自一次实际故障的包序列（open GOP、关键帧间隔 10.427s、
+// mkv time_base=1/1000），用表驱动方式重放，不依赖任何完整视频文件。
 
 #include <hls_packet_timing.h>
 
@@ -185,14 +185,14 @@ TEST(HlsDtsTracker, RealDeltaRetreatIsKeptInsteadOfDropped) {
 }
 
 TEST(HlsDtsTracker, RealSegmentHeadSequenceStaysMonotonic) {
-    // 真实故障分片（154.071s 起）的解码顺序前 8 个包：
-    // 前两个 dts 缺失，第三个恢复为真实 dts 并落在已推进的 dts 之后。
+    // 故障分片起点的解码顺序前 8 个包：
+    // 前两个 dts 缺失，第三个恢复为真实 dts，落在已推进的 dts 之后。
     HlsDtsTracker tracker = makeTracker();
     const std::vector<TimingSample> samples = {
         {154071, kHlsNoPts, "CRA 关键帧，dts 缺失"},
         {154029, kHlsNoPts, "RASL 前导帧，dts 缺失"},
         {153987, 153987, "RASL 前导帧，真实 dts"},
-        {154196, 154029, "TRAIL 参考帧（曾被 muxer 拒收）"},
+        {154196, 154029, "TRAIL 参考帧"},
         {154154, 154071, "TRAIL"},
         {154112, 154112, "TRAIL"},
         {154321, 154154, "TRAIL"},

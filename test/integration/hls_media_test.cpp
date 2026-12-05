@@ -1,7 +1,7 @@
 // hls_media_test.cpp
 //
 // 集成测试：用 fixtures/ 下的小样本 mkv 走完整的 generateSegment 链路，
-// 校验修复后的行为——分片里的视频 dts 严格递增、muxer 不再拒包、TS 可以正常解码。
+// 校验分片输出——视频 dts 严格递增、muxer 不拒包、每个分片都能正常解码。
 // 不放完整视频：样本由 test/fixtures/generate-fixtures.mjs 现场生成（open GOP / closed GOP）。
 
 #include <Hls.h>
@@ -27,8 +27,9 @@ extern "C" {
 namespace {
 
 constexpr int kIoBufferSize = 4096;
-// 一个分片允许的未解码帧上限：open GOP 起点的前导帧在单独解码时缺少参考，
-// 结构上解不出来，但不影响后续帧，因此留一点余量。
+// 一个分片允许的未解码帧上限：open GOP 分片以 CRA 起始，紧随其后的 RASL 前导帧
+// 引用上一个 GOP 的参考帧，独立解码时这些帧不在分片内，必然解不出来。
+// 这属于 open GOP 的结构限制，不代表生成失败，因此按比例留余量。
 constexpr double kMinDecodeRatio = 0.9;
 
 // 收集 Hls 日志；generateSegment 在 builder 线程里写，用互斥量保护。

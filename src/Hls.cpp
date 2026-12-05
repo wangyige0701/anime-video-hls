@@ -105,8 +105,8 @@ namespace {
     // 把 bitstream filter 内部已经可取的 packet 全部取出并写入 muxer。
     //
     // bsf 采用"送入 packet -> 取出 packet"的模型，一个输入可能产生零个或多个输出；
-    // 这里的返回值必须被调用方检查：以前写失败只 break 出循环，坏分片会带着缺失的
-    // 参考帧正常返回，前端看到的就是整段花屏。
+    // 这里的返回值必须被调用方检查：写失败的 packet 会从输出里消失，若它是后续帧的
+    // 参考帧，分片生成仍会“成功”返回，直到播放时才暴露为该段画面无法解码。
     //
     // @param pkt 复用的 packet 容器；send 成功时所有权已转移给 bsf，这里只接收输出。
     // @param out_index 主视频在输出容器中的流序号。
@@ -356,7 +356,8 @@ Hls::Hls(
 
         last_video_pts = pkt.pts;
 
-        // 记录全片最大的 pts-dts 差，也就是这条流实际使用的重排量（B 帧深度）。
+        // 记录全片最大的 pts-dts 差值，也就是这条流实际出现的最大解码重排跨度。
+        // 单位是视频 time_base 的 tick，不是“B 帧个数”，也不能直接当秒数用。
         // generateSegment 在分片起点拿不到 dts 时，用它给首帧定位一个足够保守的 dts；
         // 这里只是统计源文件特征，不参与分片边界计算，也不修改任何时间戳。
         if (pkt.dts != AV_NOPTS_VALUE && pkt.pts > pkt.dts) {
@@ -963,7 +964,7 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
     // resend_headers 会重复写 PAT/PMT 等节目表信息；所有 segment 属于同一条连续 VOD 时间轴。
     av_dict_set(&opts, "mpegts_flags", "resend_headers", 0);
     // - 独立分片不需要 muxer 做长时间缓存
-    // - 前端按需请求
+    // - 每个分片由播放器按需单独请求
     // - 减少首帧延迟
     // muxdelay/muxpreload 设为 0，尽量减少 muxer 为交织音视频而等待的时间。
     av_dict_set(&opts, "muxdelay", "0", 0); // 控制 muxer 缓冲数据的时间，0 表示尽快写 packet
@@ -993,8 +994,8 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
             );
         }
         video_dts_tracker.frame_step = frame_step;
-        // 用构造阶段统计到的真实重排量给缺失 dts 的首帧定位：再多留一帧余量，
-        // 保证它一定小于后面恢复出来的真实 dts。video_delay 只在统计不到时兜底。
+        // 用构造阶段统计到的真实重排跨度给缺失 dts 的首帧定位：再多留一帧余量，
+        // 使它落在后续恢复出来的真实 dts 之前；统计不到时才退回 video_delay 估算。
         const int reorder_frames = std::max(0, video_in_stream->codecpar->video_delay);
         const int64_t observed_span = av_rescale_q(
             video_reorder_span,
@@ -1152,8 +1153,8 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
             const int64_t resolved_dts =
                 video_dts_tracker.resolve(pkt.pts, pkt.dts, &dts_repaired, &dts_skip);
             if (dts_skip) {
-                // 该帧的 PTS 已经在已写时间轴之内，且无法给出合法 dts；丢弃并计数，
-                // 不让单帧异常拖垮整个分片（正常片源不会走到这里）。
+                // 该帧的 PTS 已落在已写时间轴之内，又找不到既不回退也不超过 PTS 的 dts。
+                // 这类帧无法被正确解码，只能丢弃并计数；正常输入不会走到这里。
                 ++skipped_dts_count;
                 av_packet_unref(&pkt);
                 continue;
@@ -1169,8 +1170,8 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
             // 送进去后，packet 可能被 bsf 接管、改写或延迟输出，所以不要按普通路径重复写入。
             int bsf_ret = av_bsf_send_packet(bsf, &pkt);
             if (bsf_ret == AVERROR(EAGAIN)) {
-                // 过滤器里还有没取出的输出（正常流程每轮都会 drain 干净）。
-                // 先把输出排空再重试一次，绝不沿用以前"直接丢包"的处理。
+                // 过滤器里还有没取出的输出。此时不能丢包重试：丢掉的输入可能含参考帧，
+                // filter 内部排队的输出也会与输入失配。先把输出排空，再重试一次 send。
                 ret = drainBitstreamFilter(
                     bsf,
                     output_ctx,
@@ -1258,7 +1259,7 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
     }
 
     if (repaired_dts_count > 0 || skipped_dts_count > 0) {
-        // 只统计修正/跳过次数，便于发现同类片源；正常片源这里恒为 0。
+        // 只输出修正/跳过次数：它反映该分片时间戳的异常程度，正常输入恒为 0。
         log(
             "debug",
             "Segment " + std::to_string(index) +

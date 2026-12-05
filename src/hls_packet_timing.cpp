@@ -56,7 +56,7 @@ int64_t HlsDtsTracker::resolve(int64_t pts, int64_t dts, bool* repaired, bool* s
 
     if (resolved == kHlsNoPts) {
         if (last_dts == kHlsNoPts) {
-            // 分片首帧且容器给不出 dts（mkv 在 seek 之后没有历史可重建）。
+            // 分片首帧且容器给不出 dts（mkv 不存 DTS，seek 之后没有前序 packet 可供重建）。
             // 按构造阶段统计到的重排量保守提前，保证它落在所有后续真实 dts 之前。
             resolved = pts - std::max<int64_t>(reorder_margin, step);
             if (resolved < 0) {
