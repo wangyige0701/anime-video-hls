@@ -233,6 +233,7 @@ Node 图片配置的处理链路固定为：
 - media/subtitle/image 的 playlist 名称限制为非空、最长 128 字节的 ASCII token（字母、数字、点、下划线、连字符），避免 M3U8 引号、换行和路径注入。
 - `src/hls_napi_options.cpp/.h` 的产品级上限为：segmentMinDuration 86400 秒、contextPoolSize 64、imageMaxConcurrency 32、globalSegmentConcurrency 64、图片分片/JPEG 上限配置各 16MiB、缓存上限配置 512MiB；这些是配置允许的最大值，不改变默认值。压缩结果和缓存字节限制不等于 decoder、原始帧或所有实例的总内存限制。
 - 配置解析不是事务式写入：字段缺省保留默认值，失败时可能已经覆盖部分输出字段；调用方必须检查返回值并停止构造或调度器更新，不能消费失败配置。
+- `Hls.configure({ globalSegmentConcurrency })` 写入 `TsTaskScheduler` 单例，是**进程级**配额：影响所有 Hls 实例，重复调用以后者为准，服务端只在模块加载时配置一次。该调度器内部不加锁，所有入口（`configure` / `submit` / `complete`）都必须在 JS 主线程调用；`ts()` 提交与 `AsyncWorker` 回调天然满足这个前提。
 
 ## 图片任务生命周期
 

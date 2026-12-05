@@ -356,6 +356,8 @@ Napi::Value HlsNapi::configure(const Napi::CallbackInfo& info) {
 
     Napi::Object options = info[0].As<Napi::Object>();
     // 默认产品上限为 64；解析失败时保持调度器现有配置，不把超限的临时读取值用于扩大 TS 并发。
+    // 写入的是进程级调度器：影响所有 Hls 实例，重复调用以后一次为准；
+    // 服务端在模块加载时配置一次即可，不需要随实例构造反复设置。
     int global_segment_concurrency = 0;
     if (!readRequiredPositiveIntegerOption(env, options, "globalSegmentConcurrency", global_segment_concurrency)) {
         return env.Null();

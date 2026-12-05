@@ -39,6 +39,11 @@ class TsTaskScheduler {
 public:
     static TsTaskScheduler& instance();
 
+    // 设置进程级 TS 并发上限，对所有 HlsNapi 实例生效。
+    //
+    // 配置是全局且可覆盖的：重复调用以后一次为准，所以调用方应在启动时设置一次，
+    // 不要按实例或按请求反复调整，否则不同实例会互相改写对方看到的配额。
+    // 与类内其他入口一样只能在 JS 主线程调用——调度器内部没有锁，安全性来自这个前提。
     void configure(int max_concurrency);
     void submit(TsWorker* worker, std::shared_ptr<HlsTaskState> state);
     void complete(std::shared_ptr<HlsTaskState> state, Napi::Env env);

@@ -1289,6 +1289,9 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
     }
 
 cleanup:
+    // 所有资源释放集中在这里：output_ctx、动态 buffer、BSF、入池的 input_ctx。
+    // 新增资源必须在同一段同步释放，并在函数开头声明、初始化为空——
+    // goto 会跳过其后的初始化语句，句柄留在内层作用域就会漏掉。
     if (ret < 0 && !err_msg.empty()) {
         log("error", err_msg + ": " + ffError(ret));
     }
