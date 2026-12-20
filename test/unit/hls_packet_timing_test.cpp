@@ -13,6 +13,7 @@ extern "C" {
 }
 
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -114,6 +115,172 @@ TEST(HlsClassifyVideoFrame, StartedSegmentWritesEveryFrame) {
         hlsClassifyVideoFrame(153987, false, 154071, 164498, true),
         HlsVideoFrameAction::Write
     );
+}
+
+TEST(HlsBackfillLeadingDts, EmptyCountReturnsEmpty) {
+    EXPECT_TRUE(hlsBackfillLeadingDts(495450, 0, 3690).empty());
+}
+
+TEST(HlsBackfillLeadingDts, WalksBackFromAnchorByFrameStep) {
+    // 实际分片 1 的首部：锚点 dts=495450，前两包缺 dts，帧步进 41ms(3690 tick)。
+    const std::vector<int64_t> values = hlsBackfillLeadingDts(495450, 2, 3690);
+    ASSERT_EQ(values.size(), 2u);
+    EXPECT_EQ(values[0], 488070);
+    EXPECT_EQ(values[1], 491760);
+    EXPECT_LT(values[0], values[1]);
+    EXPECT_LT(values[1], 495450);
+}
+
+TEST(HlsBackfillLeadingDts, SingleLeadingPacket) {
+    const std::vector<int64_t> values = hlsBackfillLeadingDts(1000, 1, 100);
+    ASSERT_EQ(values.size(), 1u);
+    EXPECT_EQ(values[0], 900);
+}
+
+TEST(HlsBackfillLeadingDts, OpenGopLeadingSampleMatchesFullFileDts) {
+    // open GOP 夹具 seek 后首部：key PTS=2002、RASL 1960、RASL 1919(锚点 dts=1919)。
+    // 整片解复用时三帧 dts 依次为 1835、1877、1919，跨度为 42ms。
+    const std::vector<int64_t> values = hlsBackfillLeadingDts(1919, 2, 42);
+    ASSERT_EQ(values.size(), 2u);
+    EXPECT_EQ(values[0], 1835);
+    EXPECT_EQ(values[1], 1877);
+}
+
+TEST(HlsBackfillLeadingDts, ZeroOrNegativeStepUsesOneTick) {
+    EXPECT_EQ(
+        hlsBackfillLeadingDts(1000, 2, 0),
+        (std::vector<int64_t>{998, 999})
+    );
+    EXPECT_EQ(
+        hlsBackfillLeadingDts(1000, 2, -50),
+        (std::vector<int64_t>{998, 999})
+    );
+}
+
+TEST(HlsBackfillLeadingDts, DistributesInsideAvailableWindowWhenFullStepDoesNotFit) {
+    // 锚点前放不下 count*step：在 [0, anchor) 内均匀分布，不能产生负 dts。
+    const std::vector<int64_t> values = hlsBackfillLeadingDts(4000, 3, 2000);
+    ASSERT_EQ(values.size(), 3u);
+    EXPECT_EQ(values[0], 0);
+    EXPECT_EQ(values[1], 1333);
+    EXPECT_EQ(values[2], 2666);
+    EXPECT_LT(values[2], 4000);
+    for (size_t i = 1; i < values.size(); ++i) {
+        EXPECT_GT(values[i], values[i - 1]);
+    }
+}
+
+TEST(HlsBackfillLeadingDts, NearZeroAnchorFallsBackToTickSequence) {
+    EXPECT_EQ(
+        hlsBackfillLeadingDts(0, 2, 3690),
+        (std::vector<int64_t>{0, 1})
+    );
+    EXPECT_EQ(
+        hlsBackfillLeadingDts(1, 3, 3690),
+        (std::vector<int64_t>{0, 1, 2})
+    );
+    // 空间足够铺开时仍均匀分布而不是直接退化为连续 tick。
+    EXPECT_EQ(
+        hlsBackfillLeadingDts(4, 2, 3690),
+        (std::vector<int64_t>{0, 2})
+    );
+}
+
+TEST(HlsBackfillLeadingDts, ExtremeValuesDoNotOverflow) {
+    const int64_t max = std::numeric_limits<int64_t>::max();
+    const std::vector<int64_t> byStep = hlsBackfillLeadingDts(max, 2, 1);
+    ASSERT_EQ(byStep.size(), 2u);
+    EXPECT_EQ(byStep[0], max - 2);
+    EXPECT_EQ(byStep[1], max - 1);
+
+    // 完整步进放不下时走均匀分布分支，乘法同样不能溢出。
+    const std::vector<int64_t> distributed = hlsBackfillLeadingDts(max, 2, max);
+    ASSERT_EQ(distributed.size(), 2u);
+    EXPECT_EQ(distributed[0], 0);
+    EXPECT_GT(distributed[1], distributed[0]);
+    EXPECT_LT(distributed[1], max);
+}
+
+TEST(HlsBackfillLeadingDts, ZeroAnchorPreservesClampFallbackSequence) {
+    // 首段 PTS 从 0 开始时无法容纳负 dts：回填得到 0、1 tick，锚点由 tracker 顺延到 2 tick，
+    // 与修复前首段字节级输出保持一致。
+    HlsDtsTracker tracker = makeTracker();
+    const std::vector<int64_t> head = hlsBackfillLeadingDts(0, 2, 3690);
+    ASSERT_EQ(head.size(), 2u);
+    EXPECT_EQ(head, (std::vector<int64_t>{0, 1}));
+
+    const Outcome first = resolve(tracker, 0, head[0]);
+    const Outcome second = resolve(tracker, 33750, head[1]);
+    const Outcome anchor = resolve(tracker, 18810, 0);
+    EXPECT_EQ(first.dts, 0);
+    EXPECT_EQ(second.dts, 1);
+    EXPECT_FALSE(first.repaired);
+    EXPECT_FALSE(second.repaired);
+    EXPECT_EQ(anchor.dts, 2);
+    EXPECT_TRUE(anchor.repaired);
+    EXPECT_FALSE(anchor.skip);
+}
+
+TEST(HlsBackfillLeadingDts, BackfilledSequenceThenAnchorAndBodyStayMonotonic) {
+    HlsDtsTracker tracker = makeTracker();
+    const std::vector<int64_t> head = hlsBackfillLeadingDts(495450, 2, 3690);
+    ASSERT_EQ(head.size(), 2u);
+
+    struct Sample {
+        int64_t pts;
+        int64_t dts;
+        const char* note;
+    };
+    const std::vector<Sample> samples = {
+        {495450, head[0], "keyframe"},
+        {510480, head[1], "second leading packet"},
+        {503010, 495450, "anchor"},
+        {499230, 499230, "body"},
+        {506790, 503010, "body"},
+        {525510, 506790, "body"},
+    };
+
+    int64_t previous = kHlsNoPts;
+    for (const Sample& sample : samples) {
+        const Outcome outcome = resolve(tracker, sample.pts, sample.dts);
+        EXPECT_FALSE(outcome.repaired) << sample.note;
+        EXPECT_FALSE(outcome.skip) << sample.note;
+        EXPECT_EQ(outcome.dts, sample.dts) << sample.note;
+        EXPECT_GT(outcome.dts, previous) << sample.note;
+        EXPECT_LE(outcome.dts, sample.pts) << sample.note;
+        previous = outcome.dts;
+    }
+}
+
+TEST(HlsBackfillLeadingDts, OpenGopLeadingPicturesStayDecodable) {
+    HlsDtsTracker tracker = makeTracker();
+    const std::vector<int64_t> head = hlsBackfillLeadingDts(1919, 2, 41);
+    ASSERT_EQ(head.size(), 2u);
+
+    struct Sample {
+        int64_t pts;
+        int64_t dts;
+        const char* note;
+    };
+    // open GOP：关键帧 PTS 2002，随后两帧 RASL 的 PTS 反而更小，但解码 dts 仍严格递增。
+    const std::vector<Sample> samples = {
+        {2002, head[0], "CRA"},
+        {1960, head[1], "RASL 1"},
+        {1919, 1919, "RASL 2"},
+        {2211, 1960, "next reference"},
+        {2127, 2002, "B frame"},
+        {2044, 2044, "B frame"},
+    };
+
+    int64_t previous = kHlsNoPts;
+    for (const Sample& sample : samples) {
+        const Outcome outcome = resolve(tracker, sample.pts, sample.dts);
+        EXPECT_FALSE(outcome.skip) << sample.note;
+        EXPECT_GT(outcome.dts, previous) << sample.note;
+        EXPECT_LE(outcome.dts, sample.pts) << sample.note;
+        previous = outcome.dts;
+    }
+    EXPECT_EQ(tracker.last_dts, 2044);
 }
 
 TEST(HlsDtsTracker, NormalSeqIsNotTouched) {

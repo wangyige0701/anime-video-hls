@@ -2,7 +2,9 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <vector>
 
 // 分片内视频帧的归属判定结果。
 // 抽成不依赖 FFmpeg 的纯函数，是为了让分片边界规则可以脱离解复用上下文做单元测试；
@@ -51,14 +53,42 @@ HlsVideoFrameAction hlsClassifyVideoFrame(
 );
 
 /**
+ * 为分片首部连续缺失 dts 的视频包回填 dts。
+ *
+ * 调用方在 `seek` 后先暂存缺少 dts 的视频包，直到遇到第一个带有效 dts 的包（锚点），
+ * 再用锚点的输出流 time_base dts 和帧步进算出这些前导包的 dts。这样首包不会被人为
+ * 推到很早的位置，分片之间的解码时间线才能与上一段连续衔接；否则 hls.js 会判定分片
+ * 时间轴重叠并平移样本，Chrome MSE 会出现丢帧和随机访问点告警。
+ *
+ * @param first_known_dts 锚点包的 dts（输出流 time_base）。
+ * @param count 锚点之前连续缺失 dts 的视频包数量；返回数组长度与之一致。
+ * @param frame_step 相邻帧的 dts 步进（输出流 time_base），非法值按至少 1 tick 处理。
+ * @return 按解码顺序排列的前导包 dts。
+ *
+ * 规则：
+ * - 锚点之前能容纳完整步进时，按 `anchor - (count - i) * step` 向前等距回推，最后一个
+ *   回填值严格小于锚点。
+ * - 回推会落到负数时，不为负值（mpegts muxer 会给整段加偏移，破坏跨分片时间轴），
+ *   改为在 `[0, first_known_dts)` 内把 count 个时间戳均匀分布；空间不足一个 tick 时
+ *   退回 `0, 1, 2, ...` 连续 tick，由 HlsDtsTracker 把锚点及后续包顺延到合法位置。
+ * - 本函数不修改 HlsDtsTracker 状态，调用方需按返回顺序依次送入 resolve，再处理锚点包。
+ */
+std::vector<int64_t> hlsBackfillLeadingDts(
+    int64_t first_known_dts,
+    std::size_t count,
+    int64_t frame_step
+);
+
+/**
  * 视频 dts 兜底状态机。
  *
  * MPEG-TS muxer 要求同一流 dts 严格递增，回退或重复会直接返回 EINVAL 并拒收该 packet。
  * 被拒收的 packet 不会向上报告错误，只是从输出里消失；如果它是后续帧的参考帧，
  * 该分片内整个 GOP 都无法正确解码，表现为一段画面异常，直到下一个随机访问点才恢复。
  *
- * 本结构只修复"缺失"和"回退"两种异常 dts，正常递增的时间戳原样返回，
- * 因此对 H.264 / HEVC / MPEG-2 等常见 remux 路径没有任何行为变化。
+ * 分片首部连续缺失 dts 的包会先由 hlsBackfillLeadingDts 在知道锚点 dts 后回填；
+ * 本结构仍负责"缺失"和"回退"两种异常 dts，正常递增的时间戳原样返回。直接以缺失 dts
+ * 调用本结构只作为找不到任何锚点（例如整段都没有 dts 或达到暂存上限）时的降级路径。
  */
 struct HlsDtsTracker {
     /** 已经交给 muxer 的最后一个视频 dts；kHlsNoPts 表示本分片还没写过视频包。 */

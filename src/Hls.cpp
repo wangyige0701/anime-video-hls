@@ -814,6 +814,16 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
     constexpr size_t max_pending_audio_packets = 4096;
     constexpr size_t max_pending_audio_bytes = 8 * 1024 * 1024;
 
+    // Matroska 等容器 seek 后最先返回的视频包通常缺少 dts，需要读到后续带有效 dts 的包
+    // 才能反推解码顺序。这里有限暂存这段首部缺失 dts 的视频包，等锚点出现后统一回填，
+    // 避免把首帧 dts 猜得过早导致跨分片解码时间线重叠。上限同时限制包数和字节数。
+    constexpr size_t max_pending_leading_video_packets = 32;
+    constexpr size_t max_pending_leading_video_bytes = 64 * 1024 * 1024;
+    std::deque<PacketPtr> pending_leading_video;
+    size_t pending_leading_video_bytes = 0;
+    // true 表示当前分片还没能确认视频首部 dts 基准（首包可能还没写或正在暂存）。
+    bool leading_dts_phase = true;
+
     AVPacket pkt{};
     bool video_started = false;
 
@@ -849,6 +859,155 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
                 "Write audio packet failed for stream " + std::to_string(input_index);
         }
         return audio_result;
+    };
+
+    // 把当前分片已暂存的音频按读取顺序交给 muxer/转码器；返回负值表示写失败，
+    // 失败原因已写入 err_msg，由外层 cleanup 统一记录并释放仍留在队列里的包。
+    auto flush_pending_audio = [&]() -> int {
+        while (!pending_audio_packets.empty()) {
+            PacketPtr audio_packet = std::move(pending_audio_packets.front());
+            pending_audio_packets.pop_front();
+            const int audio_ret = write_audio_packet(audio_packet.get());
+            if (audio_ret < 0) {
+                return audio_ret;
+            }
+        }
+        pending_audio_bytes = 0;
+        return 0;
+    };
+
+    // 写入一个已确认属于当前分片的主视频包。
+    //
+    // 只把输入流 time_base 换算到输出流 time_base，随后由 HlsDtsTracker 补齐/修正异常 dts；
+    // explicit_output_dts 非 kHlsNoPts 时表示分片首部缺失 dts 的回填结果，已经是输出流
+    // time_base，不再重复换算。BSF 与普通写入两条路径都必须检查错误，写失败的参考帧会让
+    // 整段无法解码。
+    auto write_video_packet = [&](AVPacket* video_packet, int64_t explicit_output_dts) -> int {
+        AVStream* video_in_stream = input_ctx->streams[video_stream_index];
+        AVStream* video_out_stream = output_ctx->streams[stream_map[video_stream_index]];
+        av_packet_rescale_ts(
+            video_packet,
+            video_in_stream->time_base,
+            video_out_stream->time_base
+        );
+        video_packet->stream_index = stream_map[video_stream_index];
+        video_packet->pos = -1;
+
+        if (explicit_output_dts != kHlsNoPts) {
+            video_packet->dts = explicit_output_dts;
+        }
+        if (video_packet->duration > 0) {
+            // 一帧时长（输出 time_base），作为后续缺失 dts 的步进。
+            video_dts_tracker.frame_step = video_packet->duration;
+        }
+
+        bool dts_repaired = false;
+        bool dts_skip = false;
+        const int64_t resolved_dts =
+            video_dts_tracker.resolve(video_packet->pts, video_packet->dts, &dts_repaired, &dts_skip);
+        if (dts_skip) {
+            // 该帧的 PTS 已落在已写时间轴之内，又找不到既不回退也不超过 PTS 的 dts。
+            // 这类帧无法被正确解码，只能丢弃并计数；正常输入不会走到这里。
+            ++skipped_dts_count;
+            av_packet_unref(video_packet);
+            return 0;
+        }
+        if (dts_repaired) {
+            video_packet->dts = resolved_dts;
+            ++repaired_dts_count;
+        }
+
+        if (bsf) {
+            // bsf 使用“送入 packet -> 取出 packet”的模型。
+            // 送进去后，packet 可能被 bsf 接管、改写或延迟输出，所以不要按普通路径重复写入。
+            int bsf_ret = av_bsf_send_packet(bsf, video_packet);
+            if (bsf_ret == AVERROR(EAGAIN)) {
+                // 过滤器里还有没取出的输出。此时不能丢包重试：丢掉的输入可能含参考帧，
+                // filter 内部排队的输出也会与输入失配。先把输出排空，再重试一次 send。
+                AVPacket drained{};
+                const int drain_ret = drainBitstreamFilter(
+                    bsf,
+                    output_ctx,
+                    drained,
+                    stream_map[video_stream_index],
+                    err_msg
+                );
+                if (drain_ret < 0) {
+                    return drain_ret;
+                }
+                bsf_ret = av_bsf_send_packet(bsf, video_packet);
+            }
+            if (bsf_ret < 0) {
+                av_packet_unref(video_packet);
+                err_msg = "Send video packet to bitstream filter failed: " + ffError(bsf_ret);
+                return bsf_ret;
+            }
+
+            AVPacket drained{};
+            const int drain_ret = drainBitstreamFilter(
+                bsf,
+                output_ctx,
+                drained,
+                stream_map[video_stream_index],
+                err_msg
+            );
+            return drain_ret;
+        }
+
+        const int write_ret = av_interleaved_write_frame(output_ctx, video_packet);
+        av_packet_unref(video_packet);
+        if (write_ret < 0) {
+            // 写失败必须上报：丢失的 packet 可能是整个 GOP 的参考帧。
+            err_msg =
+                "Write video packet failed for stream " + std::to_string(video_stream_index) +
+                ": " + ffError(write_ret);
+            return write_ret;
+        }
+        return 0;
+    };
+
+    // 结束分片首部 dts 等待：先回放暂存音频（与“关键帧确认后再写音频”的顺序一致），
+    // 再把暂存的首部视频包写出。
+    // anchor_output_dts 为 kHlsNoPts 表示整个等待期间没有拿到有效 dts（或达到缓存
+    // 上限/分片结束），此时退回 HlsDtsTracker 自身的缺失 dts 兜底，保证不丢包不误丢段。
+    auto flush_leading_video = [&](int64_t anchor_output_dts, int64_t anchor_frame_step) -> int {
+        const int audio_ret = flush_pending_audio();
+        if (audio_ret < 0) {
+            return audio_ret;
+        }
+
+        const size_t leading_count = pending_leading_video.size();
+        if (leading_count > 0) {
+            if (anchor_output_dts != kHlsNoPts) {
+                // 已有锚点：按解码顺序向前回填缺失 dts，再依次交给 tracker 做最终合法性检查。
+                const std::vector<int64_t> backfilled = hlsBackfillLeadingDts(
+                    anchor_output_dts,
+                    leading_count,
+                    anchor_frame_step
+                );
+                for (size_t i = 0; i < leading_count; ++i) {
+                    PacketPtr video_packet = std::move(pending_leading_video.front());
+                    pending_leading_video.pop_front();
+                    ++repaired_dts_count;
+                    const int video_ret = write_video_packet(video_packet.get(), backfilled[i]);
+                    if (video_ret < 0) {
+                        return video_ret;
+                    }
+                }
+            } else {
+                for (size_t i = 0; i < leading_count; ++i) {
+                    PacketPtr video_packet = std::move(pending_leading_video.front());
+                    pending_leading_video.pop_front();
+                    const int video_ret = write_video_packet(video_packet.get(), kHlsNoPts);
+                    if (video_ret < 0) {
+                        return video_ret;
+                    }
+                }
+            }
+        }
+        pending_leading_video_bytes = 0;
+        leading_dts_phase = false;
+        return 0;
     };
 
     // seek 到目标时间
@@ -1041,7 +1200,6 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
         }
 
         AVStream* in_stream = input_ctx->streams[in_index];
-        AVStream* out_stream = output_ctx->streams[stream_map[in_index]];
 
         if (in_index == video_stream_index) {
             // 分片归属规则集中在 hlsClassifyVideoFrame，便于单元测试覆盖边界。
@@ -1081,54 +1239,124 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
                     ", pendingAudioPackets=" +
                     std::to_string(pending_audio_packets.size())
                 );
+            }
 
-                // 必须在当前视频关键帧之后才确认分片起点，但暂存音频在 demux 时间线上位于
-                // 该关键帧之前，因此先按原读取顺序送入 mux/transcoder，再写当前视频 packet。
-                while (!pending_audio_packets.empty()) {
-                    PacketPtr audio_packet = std::move(pending_audio_packets.front());
-                    pending_audio_packets.pop_front();
-                    ret = write_audio_packet(audio_packet.get());
-                    if (ret < 0) {
+            // 首部 dts 处理：seek 后最先返回的几个视频包可能没有 dts，直接猜一个过早的
+            // dts 会让 hls.js 判定分片解码时间线重叠并平移样本，Chrome 随之丢帧。
+            // 先暂存这些包，等拿到第一个有效 dts（锚点）后按帧步进向前回填，再按顺序写出。
+            if (leading_dts_phase) {
+                const bool input_dts_valid = pkt.dts != AV_NOPTS_VALUE;
+                if (!input_dts_valid) {
+                    const size_t packet_bytes = static_cast<size_t>(std::max(0, pkt.size));
+                    if (pending_leading_video.size() >= max_pending_leading_video_packets ||
+                        pending_leading_video_bytes + packet_bytes > max_pending_leading_video_bytes) {
+                        // 等待超过上限（异常容器几乎整段缺 dts）：放弃回填，退回 tracker 兜底，
+                        // 当前包随后按普通路径写出。
+                        const int flush_ret = flush_leading_video(kHlsNoPts, 0);
+                        if (flush_ret < 0) {
+                            ret = flush_ret;
+                            av_packet_unref(&pkt);
+                            goto cleanup;
+                        }
+                    } else {
+                        AVPacket* cloned_packet = av_packet_clone(&pkt);
+                        if (!cloned_packet) {
+                            ret = AVERROR(ENOMEM);
+                            err_msg = "Clone leading video packet failed";
+                            av_packet_unref(&pkt);
+                            goto cleanup;
+                        }
+                        pending_leading_video_bytes += packet_bytes;
+                        pending_leading_video.emplace_back(cloned_packet);
+                        av_packet_unref(&pkt);
+                        continue;
+                    }
+                } else if (!pending_leading_video.empty()) {
+                    // 找到锚点：把锚点 dts 和帧步进换算到输出流 time_base，回填暂存的首部包。
+                    AVStream* video_out_stream = output_ctx->streams[stream_map[video_stream_index]];
+                    const int64_t anchor_dts = av_rescale_q(
+                        pkt.dts,
+                        in_stream->time_base,
+                        video_out_stream->time_base
+                    );
+                    int64_t frame_step = video_dts_tracker.frame_step;
+                    if (pkt.duration > 0) {
+                        const int64_t duration = av_rescale_q(
+                            pkt.duration,
+                            in_stream->time_base,
+                            video_out_stream->time_base
+                        );
+                        if (duration > 0) {
+                            frame_step = duration;
+                        }
+                    }
+                    const int flush_ret = flush_leading_video(anchor_dts, frame_step);
+                    if (flush_ret < 0) {
+                        ret = flush_ret;
+                        av_packet_unref(&pkt);
                         goto cleanup;
                     }
+                } else {
+                    // 首包本身已有有效 dts：沿用原路径，在写视频关键帧前先回放暂存音频。
+                    if (frame_action == HlsVideoFrameAction::StartSegment) {
+                        const int audio_ret = flush_pending_audio();
+                        if (audio_ret < 0) {
+                            ret = audio_ret;
+                            av_packet_unref(&pkt);
+                            goto cleanup;
+                        }
+                    }
+                    leading_dts_phase = false;
                 }
-                pending_audio_bytes = 0;
             }
-        } else if (!video_started) {
-            // seek 可能退到上一关键帧；只暂存位于当前分片起点及之后的音频，绝不把上一
-            // 分片的音频带入当前分片。无时间戳 packet 无法安全判断归属，因此仍然丢弃。
-            const int64_t packet_pts =
-                pkt.pts != AV_NOPTS_VALUE ? pkt.pts : pkt.dts;
-            const int64_t audio_start_pts = av_rescale_q(
-                start_pts,
-                video_time_base,
-                in_stream->time_base
-            );
-            if (packet_pts != AV_NOPTS_VALUE && packet_pts >= audio_start_pts) {
-                if (pending_audio_packets.size() >= max_pending_audio_packets ||
-                    pending_audio_bytes + static_cast<size_t>(std::max(0, pkt.size)) >
-                        max_pending_audio_bytes) {
-                    ret = AVERROR(ENOBUFS);
-                    err_msg = "Pending audio before video keyframe exceeded safety limit";
-                    av_packet_unref(&pkt);
-                    goto cleanup;
-                }
 
-                AVPacket* cloned_packet = av_packet_clone(&pkt);
-                if (!cloned_packet) {
-                    ret = AVERROR(ENOMEM);
-                    err_msg = "Clone pending audio packet failed";
-                    av_packet_unref(&pkt);
-                    goto cleanup;
-                }
-                pending_audio_bytes += static_cast<size_t>(std::max(0, pkt.size));
-                pending_audio_packets.emplace_back(cloned_packet);
+            // 正常视频包，或首部等待结束后的当前包；显式回填只在 flush_leading_video 内完成。
+            const int video_ret = write_video_packet(&pkt, kHlsNoPts);
+            if (video_ret < 0) {
+                ret = video_ret;
+                av_packet_unref(&pkt);
+                goto cleanup;
             }
-            av_packet_unref(&pkt);
             continue;
         }
 
         if (in_stream->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
+            // 分片起点确认前，或首部视频 dts 仍在等待锚点时，音频先暂存：前者是 seek
+            // 退到上一关键帧的片段，后者要等起点和首部时间线确认后一起按读取顺序回放。
+            if (!video_started || !pending_leading_video.empty()) {
+                // seek 可能退到上一关键帧；只暂存位于当前分片起点及之后的音频，绝不把上一
+                // 分片的音频带入当前分片。无时间戳 packet 无法安全判断归属，因此仍然丢弃。
+                const int64_t packet_pts =
+                    pkt.pts != AV_NOPTS_VALUE ? pkt.pts : pkt.dts;
+                const int64_t audio_start_pts = av_rescale_q(
+                    start_pts,
+                    video_time_base,
+                    in_stream->time_base
+                );
+                if (packet_pts != AV_NOPTS_VALUE && packet_pts >= audio_start_pts) {
+                    if (pending_audio_packets.size() >= max_pending_audio_packets ||
+                        pending_audio_bytes + static_cast<size_t>(std::max(0, pkt.size)) >
+                            max_pending_audio_bytes) {
+                        ret = AVERROR(ENOBUFS);
+                        err_msg = "Pending audio while resolving segment video start exceeded safety limit";
+                        av_packet_unref(&pkt);
+                        goto cleanup;
+                    }
+
+                    AVPacket* cloned_packet = av_packet_clone(&pkt);
+                    if (!cloned_packet) {
+                        ret = AVERROR(ENOMEM);
+                        err_msg = "Clone pending audio packet failed";
+                        av_packet_unref(&pkt);
+                        goto cleanup;
+                    }
+                    pending_audio_bytes += static_cast<size_t>(std::max(0, pkt.size));
+                    pending_audio_packets.emplace_back(cloned_packet);
+                }
+                av_packet_unref(&pkt);
+                continue;
+            }
+
             // 非白名单音频保持输入时间基交给 decoder；白名单音频由统一辅助路径 remux。
             ret = write_audio_packet(&pkt);
             av_packet_unref(&pkt);
@@ -1138,87 +1366,17 @@ std::vector<uint8_t> Hls::generateSegment(int index) {
             continue;
         }
 
-        // packet 的 PTS/DTS 从所属输入流 time_base 转到输出流 time_base；不是统一按视频 time_base 解释音频。
-        // 仅换算计时单位，保留输入时间戳关系和缺失标记；不能为满足 DTS <= PTS 而人为重排或抬高时间戳。
-        // B-frame 的显示/解码顺序可能不同；遇到 muxer 报错应追查原始时间戳，而不是在此全局修正。
-        // 唯一例外是"缺失/回退"的 dts 兜底，见下面 HlsDtsTracker 的说明。
-        av_packet_rescale_ts(&pkt, in_stream->time_base, out_stream->time_base);
+        // 其余流不应该进入 TS：stream_map 已在创建输出流时过滤。
+        av_packet_unref(&pkt);
+    }
 
-        pkt.stream_index = stream_map[in_index];
-
-        pkt.pos = -1;
-
-        // 主视频的 dts 只补齐缺失值、修正回退值，正常递增的时间戳原样通过；
-        // 音频链不经过这里：白名单音频保持原 remux 行为，转码音频由 HlsAudioTranscoder 自己排时间戳。
-        if (in_index == video_stream_index) {
-            if (pkt.duration > 0) {
-                // 一帧时长（输出 time_base），作为缺失 dts 的定位步进。
-                video_dts_tracker.frame_step = pkt.duration;
-            }
-            bool dts_repaired = false;
-            bool dts_skip = false;
-            const int64_t resolved_dts =
-                video_dts_tracker.resolve(pkt.pts, pkt.dts, &dts_repaired, &dts_skip);
-            if (dts_skip) {
-                // 该帧的 PTS 已落在已写时间轴之内，又找不到既不回退也不超过 PTS 的 dts。
-                // 这类帧无法被正确解码，只能丢弃并计数；正常输入不会走到这里。
-                ++skipped_dts_count;
-                av_packet_unref(&pkt);
-                continue;
-            }
-            if (dts_repaired) {
-                pkt.dts = resolved_dts;
-                ++repaired_dts_count;
-            }
-        }
-
-        if (bsf && in_index == video_stream_index) {
-            // bsf 使用“送入 packet -> 取出 packet”的模型。
-            // 送进去后，packet 可能被 bsf 接管、改写或延迟输出，所以不要按普通路径重复写入。
-            int bsf_ret = av_bsf_send_packet(bsf, &pkt);
-            if (bsf_ret == AVERROR(EAGAIN)) {
-                // 过滤器里还有没取出的输出。此时不能丢包重试：丢掉的输入可能含参考帧，
-                // filter 内部排队的输出也会与输入失配。先把输出排空，再重试一次 send。
-                ret = drainBitstreamFilter(
-                    bsf,
-                    output_ctx,
-                    pkt,
-                    stream_map[video_stream_index],
-                    err_msg
-                );
-                if (ret < 0) {
-                    goto cleanup;
-                }
-                bsf_ret = av_bsf_send_packet(bsf, &pkt);
-            }
-            if (bsf_ret < 0) {
-                av_packet_unref(&pkt);
-                ret = bsf_ret;
-                err_msg = "Send video packet to bitstream filter failed: " + ffError(bsf_ret);
-                goto cleanup;
-            }
-
-            ret = drainBitstreamFilter(
-                bsf,
-                output_ctx,
-                pkt,
-                stream_map[video_stream_index],
-                err_msg
-            );
-            if (ret < 0) {
-                goto cleanup;
-            }
-        } else {
-            const int write_ret = av_interleaved_write_frame(output_ctx, &pkt);
-            av_packet_unref(&pkt);
-            if (write_ret < 0) {
-                // 写失败必须上报：丢失的 packet 可能是整个 GOP 的参考帧。
-                ret = write_ret;
-                err_msg =
-                    "Write packet failed for stream " + std::to_string(in_index) +
-                    ": " + ffError(write_ret);
-                goto cleanup;
-            }
+    // 分片读到结尾仍没等到首部 dts 锚点（如整段缺失 dts 或锚点之前就结束）：
+    // 先补写暂存音频和视频，再进入 trailer，不能在 trailer 前丢弃已确认属于本段的包。
+    if (!pending_leading_video.empty()) {
+        const int flush_ret = flush_leading_video(kHlsNoPts, 0);
+        if (flush_ret < 0) {
+            ret = flush_ret;
+            goto cleanup;
         }
     }
     // 结束 mux

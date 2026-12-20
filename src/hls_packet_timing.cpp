@@ -3,6 +3,7 @@
 #include <hls_packet_timing.h>
 
 #include <algorithm>
+#include <limits>
 
 HlsVideoFrameAction hlsClassifyVideoFrame(
     int64_t pts,
@@ -35,6 +36,59 @@ HlsVideoFrameAction hlsClassifyVideoFrame(
     }
 
     return HlsVideoFrameAction::Write;
+}
+
+std::vector<int64_t> hlsBackfillLeadingDts(
+    int64_t first_known_dts,
+    std::size_t count,
+    int64_t frame_step
+) {
+    std::vector<int64_t> values(count, 0);
+    if (count == 0) {
+        return values;
+    }
+
+    const int64_t step = std::max<int64_t>(1, frame_step);
+    // 用除法判断 count * step <= first_known_dts，避免 count 很大时乘法溢出。
+    if (first_known_dts >= 0 &&
+        count <= static_cast<std::size_t>(std::numeric_limits<int64_t>::max()) &&
+        first_known_dts / step >= static_cast<int64_t>(count)) {
+        const int64_t start = first_known_dts - static_cast<int64_t>(count) * step;
+        for (std::size_t i = 0; i < count; ++i) {
+            values[i] = start + static_cast<int64_t>(i) * step;
+        }
+        return values;
+    }
+
+    // 无法按完整步进回推：负 dts 会让 mpegts muxer 给整段加偏移，破坏连续 VOD 时间轴。
+    // 若锚点之前还有足够 tick，就把前导包均匀铺在 [0, first_known_dts)：
+    // floor(first_known_dts * i / count) 用商和余数逐步累加计算，避免 int64 乘法溢出。
+    if (first_known_dts >= 0 &&
+        count <= static_cast<std::size_t>(std::numeric_limits<int64_t>::max()) &&
+        first_known_dts >= static_cast<int64_t>(count)) {
+        const int64_t total = first_known_dts;
+        const int64_t divisor = static_cast<int64_t>(count);
+        const int64_t quotient = total / divisor;
+        const int64_t remainder = total % divisor;
+        int64_t remainder_acc = 0;
+        int64_t extra = 0;
+        for (std::size_t i = 0; i < count; ++i) {
+            values[i] = quotient * static_cast<int64_t>(i) + extra;
+            remainder_acc += remainder;
+            if (remainder_acc >= divisor) {
+                remainder_acc -= divisor;
+                ++extra;
+            }
+        }
+        return values;
+    }
+
+    // 锚点为负或空间不足以区分每个包：退回连续 tick，由 HlsDtsTracker 顺延锚点与后续包。
+    // 锚点之前通常只有极少数首部包，连续 tick 不会掩盖正常帧步进路径。
+    for (std::size_t i = 0; i < count; ++i) {
+        values[i] = static_cast<int64_t>(i);
+    }
+    return values;
 }
 
 int64_t HlsDtsTracker::resolve(int64_t pts, int64_t dts, bool* repaired, bool* skip) {
